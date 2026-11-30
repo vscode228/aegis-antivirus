@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip pyinstaller pillow
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Build GUI
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name Aegis `
+            --icon "assets\aegis.ico" `
+            --add-data "signatures;signatures" `
+            --add-data "assets;assets" `
+            --collect-submodules aegis `
+            run_gui.py
+
+      - name: Build CLI
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --console --name aegis-cli `
+            --add-data "signatures;signatures" `
+            --collect-submodules aegis `
+            aegis\__main__.py
+
+      - name: Package
+        run: |
+          Compress-Archive -Path dist\Aegis\* -DestinationPath Aegis-windows.zip
+          Copy-Item dist\aegis-cli.exe aegis-cli.exe
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Aegis ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            Aegis-windows.zip
+            aegis-cli.exe

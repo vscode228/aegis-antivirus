@@ -1,0 +1,657 @@
+"""Scan orchestration: walking targets, analysing files and storing results."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import stat
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+from .config import Settings
+from .engine.archive import inspect_archive
+from .engine.hashes import hash_bytes, hash_file
+from .engine.heuristics import EXECUTABLE_EXTENSIONS, evaluate_file
+from .engine.pe import parse_pe, pe_rule_text
+from .engine.rules import RuleContext
+from .engine.strings import extract_iocs, extract_strings
+from .models import FileScan, Finding, ScanSummary
+from .paths import BASE_DIR, SIGNATURES_DIR
+
+MB = 1024 * 1024
+SKIP_NAMES = {
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+    "dumpstack.log.tmp",
+    "dumpstack.log",
+}
+SKIP_EXTENSIONS = {".tmp", ".etl", ".cache", ".lock"}
+MAX_FINDINGS = 80
+
+ProgressCallback = Callable[[int, str, FileScan], None]
+
+
+@dataclass
+class ScanOptions:
+    recursive: bool = True
+    max_file_size_mb: int = 128
+    deep_analysis_mb: int = 32
+    scan_archives: bool = True
+    max_archive_entries: int = 500
+    max_archive_mb: int = 64
+    use_cache: bool = True
+    auto_quarantine: bool = False
+    follow_symlinks: bool = False
+    excluded_dirs: list[str] = field(default_factory=list)
+    excluded_extensions: list[str] = field(default_factory=list)
+    malicious_threshold: int = 70
+    suspicious_threshold: int = 40
+    max_files: int = 0
+
+    @classmethod
+    def from_settings(cls, settings: Settings, **overrides: Any) -> "ScanOptions":
+        options = cls(
+            max_file_size_mb=settings.max_file_size_mb,
+            deep_analysis_mb=settings.deep_analysis_mb,
+            scan_archives=settings.scan_archives,
+            max_archive_entries=settings.max_archive_entries,
+            max_archive_mb=settings.max_archive_mb,
+            auto_quarantine=settings.auto_quarantine,
+            follow_symlinks=settings.follow_symlinks,
+            excluded_dirs=list(settings.excluded_dirs),
+            excluded_extensions=list(settings.excluded_extensions),
+            malicious_threshold=settings.malicious_threshold,
+            suspicious_threshold=settings.suspicious_threshold,
+        )
+        for key, value in overrides.items():
+            if hasattr(options, key):
+                setattr(options, key, value)
+        return options
+
+
+def _under(path: str, root: str) -> bool:
+    try:
+        left = os.path.normcase(os.path.abspath(path))
+        right = os.path.normcase(os.path.abspath(root))
+        return os.path.commonpath([left, right]) == right
+    except (ValueError, OSError):
+        return False
+
+
+def _is_reparse_point(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attributes = getattr(st, "st_file_attributes", 0)
+    return bool(attributes & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def default_quick_targets() -> list[str]:
+    home = Path.home()
+    appdata = Path(os.environ.get("APPDATA", home / "AppData" / "Roaming"))
+    programdata = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+    candidates = [
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+        str(home / "Downloads"),
+        str(home / "Desktop"),
+        str(home / "Documents"),
+        str(appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"),
+        str(programdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"),
+    ]
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in candidates:
+        if not item:
+            continue
+        path = os.path.abspath(item)
+        key = os.path.normcase(path)
+        if key in seen or not os.path.isdir(path):
+            continue
+        if _under(path, str(BASE_DIR)):
+            continue
+        seen.add(key)
+        out.append(path)
+    return out
+
+
+def default_full_targets() -> list[str]:
+    if os.name == "nt":
+        try:
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            drives: list[str] = []
+            for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+                if not mask & (1 << index):
+                    continue
+                root = f"{letter}:\\"
+                if ctypes.windll.kernel32.GetDriveTypeW(root) == 3:  # DRIVE_FIXED
+                    drives.append(root)
+            if drives:
+                return drives
+        except (AttributeError, OSError):
+            pass
+    return [os.path.abspath(os.sep)]
+
+
+class Scanner:
+    def __init__(
+        self,
+        storage: Any,
+        signatures: Any,
+        *,
+        quarantine: Any = None,
+        self_paths: Iterable[str] | None = None,
+    ):
+        self.storage = storage
+        self.signatures = signatures
+        self.quarantine = quarantine
+        self.self_paths = [
+            os.path.abspath(path)
+            for path in (self_paths if self_paths is not None else (BASE_DIR, SIGNATURES_DIR))
+        ]
+
+    # -- walking -------------------------------------------------------
+    def _skip_dir(self, path: str, options: ScanOptions) -> bool:
+        lower = path.lower()
+        for root in self.self_paths:
+            if _under(path, root):
+                return True
+        for fragment in options.excluded_dirs:
+            if fragment and fragment.lower() in lower:
+                return True
+        if not options.follow_symlinks and _is_reparse_point(path):
+            return True
+        name = os.path.basename(path.rstrip("\\/")).lower()
+        if name in {"$recycle.bin", "system volume information"}:
+            return True
+        return False
+
+    def _skip_file(self, path: str, options: ScanOptions) -> bool:
+        for root in self.self_paths:
+            if _under(path, root):
+                return True
+        name = os.path.basename(path).lower()
+        if name in SKIP_NAMES:
+            return True
+        suffix = os.path.splitext(name)[1]
+        if suffix in SKIP_EXTENSIONS:
+            return True
+        for excluded in options.excluded_extensions:
+            if excluded and suffix == excluded.lower():
+                return True
+        if not options.follow_symlinks and _is_reparse_point(path):
+            return True
+        return False
+
+    def iter_files(self, target: str, options: ScanOptions) -> Iterator[str]:
+        target = os.path.abspath(target)
+        if os.path.isfile(target):
+            if not self._skip_file(target, options):
+                yield target
+            return
+        if not os.path.isdir(target):
+            return
+        if not options.recursive:
+            try:
+                entries = sorted(os.scandir(target), key=lambda e: e.name.lower())
+            except OSError:
+                return
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=options.follow_symlinks):
+                        if not self._skip_file(entry.path, options):
+                            yield entry.path
+                except OSError:
+                    continue
+            return
+        for root, dirs, files in os.walk(
+            target,
+            topdown=True,
+            followlinks=options.follow_symlinks,
+            onerror=lambda _exc: None,
+        ):
+            dirs[:] = sorted(
+                (d for d in dirs if not self._skip_dir(os.path.join(root, d), options)),
+                key=str.lower,
+            )
+            for name in sorted(files, key=str.lower):
+                path = os.path.join(root, name)
+                if not self._skip_file(path, options):
+                    yield path
+
+    def _iter_targets(
+        self, targets: Iterable[str], options: ScanOptions
+    ) -> Iterator[str]:
+        seen: set[str] = set()
+        emitted = 0
+        for target in targets:
+            for path in self.iter_files(target, options):
+                key = os.path.normcase(path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                yield path
+                emitted += 1
+                if options.max_files and emitted >= options.max_files:
+                    return
+
+    # -- single file ---------------------------------------------------
+    def scan_file(
+        self, path: str, options: ScanOptions, *, depth: int = 0
+    ) -> FileScan:
+        started = time.perf_counter()
+        path = os.path.abspath(path)
+
+        def finish(result: FileScan) -> FileScan:
+            result.duration_ms = int((time.perf_counter() - started) * 1000)
+            return result
+
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            return finish(FileScan(path=path, verdict="error", error=str(exc)))
+        if not stat.S_ISREG(st.st_mode):
+            return finish(FileScan(path=path, verdict="clean", skipped=True))
+
+        size = int(st.st_size)
+        mtime = float(st.st_mtime)
+        attributes = int(getattr(st, "st_file_attributes", 0) or 0)
+        if size > options.max_file_size_mb * MB:
+            return finish(
+                FileScan(
+                    path=path,
+                    size=size,
+                    mtime=mtime,
+                    verdict="clean",
+                    skipped=True,
+                    error=f"больше лимита {options.max_file_size_mb} МБ",
+                )
+            )
+
+        sig_version = getattr(self.signatures, "version", "")
+        if options.use_cache and self.storage is not None:
+            cached = self.storage.get_cache(path, size, mtime, sig_version)
+            if cached:
+                data = dict(cached)
+                data["path"] = path
+                data["mtime"] = mtime
+                data["cached"] = True
+                result = FileScan.from_dict(data)
+                result.duration_ms = int((time.perf_counter() - started) * 1000)
+                if result.sha256 and self.storage.is_allowed(result.sha256):
+                    result.verdict = "clean"
+                    result.score = 0
+                    result.signature = ""
+                    result.findings = [
+                        Finding(
+                            rule_id="ALLOWLIST",
+                            name="Файл в белом списке",
+                            severity="info",
+                            score=0,
+                            description="Хеш файла добавлен в доверенные.",
+                            evidence=result.sha256,
+                        )
+                    ]
+                if (
+                    options.auto_quarantine
+                    and result.verdict == "malicious"
+                    and depth == 0
+                    and not result.quarantined
+                ):
+                    self._quarantine_result(result, attributes)
+                return result
+
+        try:
+            hashes = hash_file(path)
+        except (OSError, ValueError) as exc:
+            return finish(FileScan(path=path, size=size, mtime=mtime, verdict="error", error=str(exc)))
+
+        read_limit = max(1, options.deep_analysis_mb) * MB
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(read_limit)
+        except OSError as exc:
+            return finish(
+                FileScan(
+                    path=path,
+                    size=size,
+                    mtime=mtime,
+                    verdict="error",
+                    error=str(exc),
+                    **hashes,
+                )
+            )
+
+        result = self._analyze(
+            path,
+            data,
+            size=size,
+            mtime=mtime,
+            options=options,
+            depth=depth,
+            hashes=hashes,
+            attributes=attributes,
+        )
+        result.duration_ms = int((time.perf_counter() - started) * 1000)
+        if self.storage is not None and result.verdict != "error":
+            self.storage.put_cache(result, sig_version)
+        if (
+            options.auto_quarantine
+            and result.verdict == "malicious"
+            and depth == 0
+        ):
+            self._quarantine_result(result, attributes)
+        return result
+
+    def scan_bytes(
+        self, label: str, data: bytes, options: ScanOptions, *, depth: int = 1
+    ) -> FileScan:
+        hashes = hash_bytes(data)
+        return self._analyze(
+            label,
+            data,
+            size=len(data),
+            mtime=0.0,
+            options=options,
+            depth=depth,
+            hashes=hashes,
+            attributes=0,
+        )
+
+    # -- analysis ------------------------------------------------------
+    def _analyze(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        size: int,
+        mtime: float,
+        options: ScanOptions,
+        depth: int,
+        hashes: dict[str, str],
+        attributes: int,
+    ) -> FileScan:
+        findings: list[Finding] = []
+        signature_name = ""
+        sha256 = (hashes.get("sha256") or "").lower()
+
+        if sha256 and self.storage is not None and self.storage.is_allowed(sha256):
+            return FileScan(
+                path=path,
+                size=size,
+                mtime=mtime,
+                verdict="clean",
+                score=0,
+                findings=[
+                    Finding(
+                        rule_id="ALLOWLIST",
+                        name="Файл в белом списке",
+                        severity="info",
+                        score=0,
+                        description="Хеш файла добавлен в доверенные.",
+                        evidence=sha256,
+                    )
+                ],
+                **hashes,
+            )
+
+        hash_hit = self.signatures.lookup(hashes)
+        if hash_hit:
+            algorithm, signature = hash_hit
+            signature_name = signature.name
+            findings.append(
+                Finding(
+                    rule_id=f"SIG-{algorithm.upper()}",
+                    name=signature.name,
+                    severity=signature.severity,
+                    score=signature.score,
+                    description=signature.description,
+                    evidence=f"{algorithm}:{hashes.get(algorithm, '')}",
+                    technique=signature.technique,
+                )
+            )
+
+        pe = parse_pe(data) if data[:2] == b"MZ" else None
+        pe_valid = bool(pe and pe.get("valid"))
+        for hit in evaluate_file(path, size=size, pe=pe if pe_valid else None, attributes=attributes):
+            findings.append(
+                Finding(
+                    rule_id=hit.rule_id,
+                    name=hit.name,
+                    severity=hit.severity,
+                    score=hit.score,
+                    description=hit.description,
+                    evidence=hit.evidence,
+                    technique=hit.technique,
+                )
+            )
+
+        strings_text = ""
+        iocs: dict[str, list[str]] = {}
+        if data:
+            extracted = extract_strings(data, limit=20000)
+            strings_text = "\n".join(extracted)
+            iocs = extract_iocs(extracted[:3000])
+        context = RuleContext(
+            strings=strings_text,
+            filename=os.path.basename(path),
+            path=path,
+            pe_text=pe_rule_text(pe if pe_valid else None),
+            raw=data,
+        )
+        for match in self.signatures.evaluate(context):
+            findings.append(
+                Finding(
+                    rule_id=match.rule_id,
+                    name=match.name,
+                    severity=match.severity,
+                    score=match.score,
+                    description=match.description,
+                    evidence=match.evidence,
+                    technique=match.technique,
+                )
+            )
+
+        archive_info: dict[str, Any] | None = None
+        if options.scan_archives and data and depth < 2:
+            report = inspect_archive(
+                data,
+                label=path,
+                max_entries=options.max_archive_entries,
+                max_uncompressed_mb=options.max_archive_mb,
+                extract_nested=depth == 0,
+            )
+            if report.is_archive:
+                findings.extend(report.findings)
+                archive_info = report.to_dict()
+                for entry_name, payload in report.nested[:10]:
+                    nested = self.scan_bytes(
+                        f"{path}!{entry_name}", payload, options, depth=depth + 1
+                    )
+                    for finding in nested.findings[:10]:
+                        findings.append(
+                            Finding(
+                                rule_id=finding.rule_id,
+                                name=f"{finding.name} [{entry_name}]",
+                                severity=finding.severity,
+                                score=finding.score,
+                                description=finding.description,
+                                evidence=f"{entry_name}: {finding.evidence}"[:200],
+                                technique=finding.technique,
+                            )
+                        )
+
+        # Deduplicate and keep the strongest findings.
+        unique: dict[tuple[str, str, str], Finding] = {}
+        for finding in findings:
+            key = (finding.rule_id, finding.name, finding.evidence)
+            if key not in unique:
+                unique[key] = finding
+        ordered = sorted(
+            unique.values(), key=lambda f: (-f.score, f.rule_id)
+        )[:MAX_FINDINGS]
+
+        score = combine_score(ordered)
+        verdict = "clean"
+        if any(f.severity == "critical" for f in ordered) or score >= options.malicious_threshold:
+            verdict = "malicious"
+        elif score >= options.suspicious_threshold:
+            verdict = "suspicious"
+
+        return FileScan(
+            path=path,
+            size=size,
+            mtime=mtime,
+            verdict=verdict,
+            score=score,
+            findings=ordered,
+            pe=pe if pe_valid else None,
+            signature=signature_name,
+            iocs=iocs,
+            archive=archive_info,
+            **hashes,
+        )
+
+    # -- quarantine ----------------------------------------------------
+    def _quarantine_result(self, result: FileScan, attributes: int = 0) -> None:
+        if self.quarantine is None or result.quarantined:
+            return
+        top = result.top_finding()
+        threat_name = result.signature or (top.name if top else "Обнаруженная угроза")
+        severity = top.severity if top else "high"
+        try:
+            item = self.quarantine.quarantine_file(
+                result.path,
+                threat_name,
+                severity=severity,
+                sha256=result.sha256,
+                findings=result.findings,
+                note=f"scan verdict={result.verdict} score={result.score}",
+            )
+            result.quarantined = True
+            result.quarantine_id = int(item["id"])
+            result.findings.append(
+                Finding(
+                    rule_id="ACTION-QUARANTINE",
+                    name="Файл перемещён в карантин",
+                    severity="info",
+                    score=0,
+                    description="Оригинал удалён, копия сохранена в карантине.",
+                    evidence=item["stored_name"],
+                )
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            result.findings.append(
+                Finding(
+                    rule_id="ACTION-QUARANTINE-FAILED",
+                    name="Не удалось переместить в карантин",
+                    severity="low",
+                    score=0,
+                    description=str(exc)[:200],
+                    evidence=result.path,
+                )
+            )
+
+    # -- multi-file scans ----------------------------------------------
+    def scan_paths(
+        self,
+        targets: Iterable[str],
+        options: ScanOptions | None = None,
+        *,
+        progress: ProgressCallback | None = None,
+        cancel: Any = None,
+        kind: str = "custom",
+        target_label: str = "",
+    ) -> ScanSummary:
+        options = options or ScanOptions()
+        clean_targets = [os.path.abspath(t) for t in targets if t]
+        if not clean_targets:
+            raise ValueError("no scan targets")
+        label = target_label or "; ".join(clean_targets)
+        scan_id = self.storage.add_scan(label, kind)
+        summary = ScanSummary(
+            scan_id=scan_id,
+            target=label,
+            kind=kind,
+            started_at=time.time(),
+        )
+        status = "done"
+        try:
+            for index, path in enumerate(
+                self._iter_targets(clean_targets, options), start=1
+            ):
+                if cancel is not None and cancel.is_set():
+                    status = "cancelled"
+                    break
+                result = self.scan_file(path, options)
+                summary.results.append(result)
+                summary.files += 1
+                if result.verdict == "malicious":
+                    summary.detections += 1
+                elif result.verdict == "suspicious":
+                    summary.suspicious += 1
+                if result.verdict == "error":
+                    summary.errors += 1
+                if result.skipped:
+                    summary.skipped += 1
+                self.storage.add_result(scan_id, result)
+                if progress is not None:
+                    try:
+                        progress(index, path, result)
+                    except Exception:
+                        pass
+        except Exception as exc:  # never leave a scan stuck in "running"
+            status = "error"
+            summary.status = "error"
+            summary.error = str(exc)
+            self.storage.log_event(
+                f"Ошибка сканирования: {exc}", level="error", category="scan"
+            )
+        finally:
+            summary.status = status
+            summary.finished_at = time.time()
+            self.storage.finish_scan(
+                scan_id,
+                files=summary.files,
+                detections=summary.detections,
+                suspicious=summary.suspicious,
+                errors=summary.errors,
+                skipped=summary.skipped,
+                status=status,
+                report_path=summary.report_path,
+            )
+        return summary
+
+    def scan_path(
+        self,
+        target: str,
+        options: ScanOptions | None = None,
+        *,
+        progress: ProgressCallback | None = None,
+        cancel: Any = None,
+        kind: str = "custom",
+    ) -> ScanSummary:
+        kind = kind or ("file" if os.path.isfile(target) else "folder")
+        return self.scan_paths(
+            [target],
+            options,
+            progress=progress,
+            cancel=cancel,
+            kind=kind,
+            target_label=os.path.abspath(target),
+        )
+
+
+def combine_score(findings: Iterable[Finding]) -> int:
+    """Strongest finding plus a dampened contribution from the rest."""
+    scores = sorted((f.score for f in findings if f.score > 0), reverse=True)
+    if not scores:
+        return 0
+    total = scores[0] + sum(scores[1:]) * 0.35
+    return min(100, int(round(total)))

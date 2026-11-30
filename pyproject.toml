@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-endpoint-guard"
+version = "1.0.0"
+description = "Aegis — статический антивирус и EDR-lite для Windows"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "vscode228" }]
+keywords = ["antivirus", "security", "malware", "scanner", "edr", "pe", "windows"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Win32 (MS Windows)",
+  "Environment :: X11 Applications",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Security",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pyinstaller>=6.0", "pillow>=10.0"]
+
+[project.scripts]
+aegis = "aegis.cli:main"
+aegis-gui = "aegis.gui:run"
+
+[project.urls]
+Homepage = "https://github.com/vscode228/aegis-antivirus"
+Issues = "https://github.com/vscode228/aegis-antivirus/issues"
+Changelog = "https://github.com/vscode228/aegis-antivirus/blob/main/CHANGELOG.md"
+
+[tool.setuptools]
+packages = ["aegis", "aegis.engine", "aegis.gui", "aegis.gui.pages"]
+
+[tool.setuptools.data-files]
+"share/aegis/signatures" = ["signatures/core.json"]
+
+[tool.setuptools.package-data]
+aegis = ["py.typed"]
+
+[tool.unittest]
+start-directory = "tests"
+top-level-directory = "."

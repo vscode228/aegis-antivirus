@@ -1,0 +1,8 @@
+# Runtime dependencies: none (standard library only).
+#
+# Development / packaging tools (optional):
+#   pyinstaller>=6.0
+#   pillow>=10.0
+#
+# Install them with:
+#   python -m pip install -e ".[dev]"

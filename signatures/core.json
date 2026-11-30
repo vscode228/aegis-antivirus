@@ -1,0 +1,494 @@
+{
+  "name": "Aegis core signatures",
+  "version": 1,
+  "updated": "2026-11-29",
+  "description": "Bundled hash indicators and behavioural rules. Extend with your own JSON files in %LOCALAPPDATA%\\Aegis\\signatures.",
+  "hashes": {
+    "sha256": {
+      "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f": {
+        "name": "EICAR-Test-File",
+        "severity": "high",
+        "score": 100,
+        "description": "Harmless EICAR anti-malware test file. Its presence proves that hash detection works.",
+        "technique": "T1204.002",
+        "family": "Test"
+      }
+    },
+    "sha1": {
+      "3395856ce81f2b7382dee72602f798b642f14140": {
+        "name": "EICAR-Test-File",
+        "severity": "high",
+        "score": 100,
+        "description": "Harmless EICAR anti-malware test file.",
+        "technique": "T1204.002",
+        "family": "Test"
+      }
+    },
+    "md5": {
+      "44d88612fea8a8f36de82e1278abb02f": {
+        "name": "EICAR-Test-File",
+        "severity": "high",
+        "score": 100,
+        "description": "Harmless EICAR anti-malware test file.",
+        "technique": "T1204.002",
+        "family": "Test"
+      }
+    }
+  },
+  "rules": [
+    {
+      "id": "AEG-CMD-001",
+      "name": "PowerShell с закодированной командой",
+      "severity": "high",
+      "score": 65,
+      "scope": "strings",
+      "description": "Обфусцированная команда PowerShell (-EncodedCommand / -enc) — типичный способ запуска полезной нагрузки.",
+      "technique": "T1059.001",
+      "tags": ["powershell", "execution"],
+      "all": ["regex:(?i)powershell(?:\\.exe)?[^\\n]{0,60}-(?:enc|encodedcommand)\\s+[A-Za-z0-9+/=]{20,}"]
+    },
+    {
+      "id": "AEG-CMD-002",
+      "name": "Скрытое окно PowerShell",
+      "severity": "medium",
+      "score": 40,
+      "scope": "strings",
+      "description": "Запуск PowerShell со скрытым окном скрывает активность от пользователя.",
+      "technique": "T1564.003",
+      "tags": ["powershell", "stealth"],
+      "all": ["regex:(?i)powershell(?:\\.exe)?[^\\n]{0,100}-w(?:indowstyle)?\\s+hidden"]
+    },
+    {
+      "id": "AEG-CMD-003",
+      "name": "Загрузка файла через PowerShell",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "DownloadString / DownloadFile / Invoke-WebRequest / BITS — загрузка второй стадии.",
+      "technique": "T1105",
+      "tags": ["powershell", "download"],
+      "any": [
+        "string:downloadstring",
+        "string:downloadfile",
+        "string:invoke-webrequest",
+        "string:start-bitstransfer",
+        "string:net.webclient"
+      ]
+    },
+    {
+      "id": "AEG-CMD-004",
+      "name": "certutil для декодирования",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "certutil -decode / -urlcache используют для декодирования и загрузки пейлоадов.",
+      "technique": "T1140",
+      "tags": ["lolbin"],
+      "all": ["regex:(?i)certutil(?:\\.exe)?[^\\n]{0,60}-(?:decode|decodehex|urlcache)"]
+    },
+    {
+      "id": "AEG-CMD-005",
+      "name": "BITS-загрузка",
+      "severity": "medium",
+      "score": 45,
+      "scope": "strings",
+      "description": "bitsadmin используется для скрытой загрузки файлов.",
+      "technique": "T1105",
+      "tags": ["lolbin", "download"],
+      "all": ["string:bitsadmin"],
+      "any": ["string:/transfer", "string:/addfile"]
+    },
+    {
+      "id": "AEG-CMD-006",
+      "name": "mshta с удалённым скриптом",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "mshta запускает HTA/JavaScript прямо из сети.",
+      "technique": "T1218.005",
+      "tags": ["lolbin"],
+      "all": ["regex:(?i)mshta(?:\\.exe)?\\s+(?:https?://|javascript:|vbscript:)"]
+    },
+    {
+      "id": "AEG-CMD-007",
+      "name": "regsvr32 scrobj.dll",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "Squiblydoo: regsvr32 запускает удалённый scriptlet.",
+      "technique": "T1218.010",
+      "tags": ["lolbin"],
+      "all": ["regex:(?i)regsvr32(?:\\.exe)?[^\\n]{0,80}(?:scrobj\\.dll|/i:https?://)"]
+    },
+    {
+      "id": "AEG-CMD-008",
+      "name": "rundll32 с удалённым кодом",
+      "severity": "high",
+      "score": 50,
+      "scope": "strings",
+      "description": "rundll32 запускает JavaScript или удалённую DLL.",
+      "technique": "T1218.011",
+      "tags": ["lolbin"],
+      "all": ["regex:(?i)rundll32(?:\\.exe)?[^\\n]{0,100}(?:javascript:|url\\.dll)"]
+    },
+    {
+      "id": "AEG-CMD-009",
+      "name": "Создание процесса через WMI",
+      "severity": "high",
+      "score": 50,
+      "scope": "strings",
+      "description": "wmic process call create — удалённое или скрытое создание процессов.",
+      "technique": "T1047",
+      "tags": ["wmi"],
+      "all": ["regex:(?i)wmic(?:\\.exe)?\\s+process\\s+call\\s+create"]
+    },
+    {
+      "id": "AEG-CMD-010",
+      "name": "Создание задачи планировщика",
+      "severity": "medium",
+      "score": 40,
+      "scope": "strings",
+      "description": "schtasks /create закрепляет запуск программы в системе.",
+      "technique": "T1053.005",
+      "tags": ["persistence"],
+      "all": ["regex:(?i)schtasks(?:\\.exe)?[^\\n]{0,60}/create"]
+    },
+    {
+      "id": "AEG-CMD-011",
+      "name": "Запуск через WScript.Shell",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "WScript.Shell.Run/Exec запускает команды из скриптов VBS/JS.",
+      "technique": "T1059.005",
+      "tags": ["script"],
+      "all": ["string:wscript.shell"],
+      "any": ["string:.run ", "string:.exec "]
+    },
+    {
+      "id": "AEG-CMD-012",
+      "name": "Автозапуск макроса Office",
+      "severity": "medium",
+      "score": 22,
+      "scope": "strings",
+      "description": "AutoOpen/Document_Open/Workbook_Open выполняются при открытии документа.",
+      "technique": "T1204.002",
+      "tags": ["macro"],
+      "any": ["string:autoopen", "string:document_open", "string:workbook_open"]
+    },
+    {
+      "id": "AEG-CMD-013",
+      "name": "Обход AMSI",
+      "severity": "high",
+      "score": 50,
+      "scope": "strings",
+      "description": "Упоминание AMSI-буфера или библиотеки — попытка отключить антивирусную проверку скриптов.",
+      "technique": "T1562.001",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)(?:amsi\\.dll|amsiscanbuffer|amsiutils)"]
+    },
+    {
+      "id": "AEG-CMD-014",
+      "name": "Исключение в Defender",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "Add-MpPreference -ExclusionPath / Set-MpPreference -Disable* отключает защиту.",
+      "technique": "T1562.001",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)(?:add-mppreference[^\\n]{0,100}-exclusion|set-mppreference[^\\n]{0,100}disable)"]
+    },
+    {
+      "id": "AEG-CMD-015",
+      "name": "Остановка службы Defender",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "sc stop windefend / net stop windefend отключает антивирус.",
+      "technique": "T1562.001",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)(?:sc(?:\\.exe)?\\s+stop\\s+(?:windefend|wscsvc)|net\\s+stop\\s+windefend)"]
+    },
+    {
+      "id": "AEG-CMD-016",
+      "name": "Отключение брандмауэра",
+      "severity": "medium",
+      "score": 45,
+      "scope": "strings",
+      "description": "netsh ... firewall off снимает сетевую защиту.",
+      "technique": "T1562.004",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)netsh[^\\n]{0,80}(?:firewall|advfirewall)[^\\n]{0,60}(?:off|disable)"]
+    },
+    {
+      "id": "AEG-CMD-017",
+      "name": "Удаление теневых копий",
+      "severity": "high",
+      "score": 70,
+      "scope": "strings",
+      "description": "vssadmin delete shadows — классический шаг ransomware.",
+      "technique": "T1490",
+      "tags": ["ransomware"],
+      "all": ["regex:(?i)vssadmin(?:\\.exe)?[^\\n]{0,80}delete[^\\n]{0,60}shadows"]
+    },
+    {
+      "id": "AEG-CMD-018",
+      "name": "Отключение восстановления системы",
+      "severity": "high",
+      "score": 60,
+      "scope": "strings",
+      "description": "bcdedit отключает recovery — файлы сложнее восстановить.",
+      "technique": "T1490",
+      "tags": ["ransomware"],
+      "all": ["regex:(?i)bcdedit(?:\\.exe)?[^\\n]{0,80}(?:recoveryenabled\\s+no|bootstatuspolicy\\s+ignoreallfailures)"]
+    },
+    {
+      "id": "AEG-CMD-019",
+      "name": "Очистка журналов событий",
+      "severity": "medium",
+      "score": 40,
+      "scope": "strings",
+      "description": "wevtutil cl / Clear-EventLog удаляет следы в журналах Windows.",
+      "technique": "T1070.001",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)(?:wevtutil(?:\\.exe)?[^\\n]{0,60}cl(?:ear-log)?\\s|clear-eventlog)"]
+    },
+    {
+      "id": "AEG-CMD-020",
+      "name": "Отключение UAC",
+      "severity": "medium",
+      "score": 45,
+      "scope": "strings",
+      "description": "EnableLUA=0 или ConsentPromptBehaviorAdmin=0 отключает контроль учётных записей.",
+      "technique": "T1548.002",
+      "tags": ["defense-evasion"],
+      "all": ["regex:(?i)(?:enablelua[^\\n]{0,30}0|consentpromptbehavioradmin[^\\n]{0,30}0)"]
+    },
+    {
+      "id": "AEG-PERS-001",
+      "name": "Автозапуск через Run-ключ",
+      "severity": "low",
+      "score": 20,
+      "scope": "strings",
+      "description": "Ссылка на CurrentVersion\\Run — распространённый механизм закрепления.",
+      "technique": "T1547.001",
+      "tags": ["persistence"],
+      "all": ["string:currentversion\\run"]
+    },
+    {
+      "id": "AEG-PERS-002",
+      "name": "Автозапуск из папки Startup",
+      "severity": "low",
+      "score": 18,
+      "scope": "strings",
+      "description": "Путь к Start Menu\\Programs\\Startup используется для автозапуска.",
+      "technique": "T1547.001",
+      "tags": ["persistence"],
+      "all": ["string:start menu\\programs\\startup"]
+    },
+    {
+      "id": "AEG-PERS-003",
+      "name": "Постоянство через WMI-подписку",
+      "severity": "medium",
+      "score": 45,
+      "scope": "strings",
+      "description": "CommandLineEventConsumer — скрытое закрепление через WMI.",
+      "technique": "T1546.003",
+      "tags": ["persistence", "wmi"],
+      "any": ["string:commandlineeventconsumer", "string:__eventfilter"]
+    },
+    {
+      "id": "AEG-PERS-004",
+      "name": "Создание службы через sc",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "sc create регистрирует новый сервис в системе.",
+      "technique": "T1543.003",
+      "tags": ["persistence"],
+      "all": ["regex:(?i)sc(?:\\.exe)?\\s+create\\s+\\w+"]
+    },
+    {
+      "id": "AEG-CRED-001",
+      "name": "Инструмент дампа учётных данных",
+      "severity": "high",
+      "score": 70,
+      "scope": "strings",
+      "description": "Строки sekurlsa / mimikatz / lsadump указывают на кражу паролей.",
+      "technique": "T1003.001",
+      "tags": ["credentials"],
+      "any": ["string:sekurlsa", "string:mimikatz", "string:lsadump"]
+    },
+    {
+      "id": "AEG-CRED-002",
+      "name": "Дамп памяти LSASS",
+      "severity": "high",
+      "score": 60,
+      "scope": "strings",
+      "description": "procdump/comsvcs.dll рядом с lsass — попытка извлечь пароли.",
+      "technique": "T1003.001",
+      "tags": ["credentials"],
+      "all": ["regex:(?i)(?:procdump|comsvcs\\.dll)[^\\n]{0,100}(?:lsass|minidump)"]
+    },
+    {
+      "id": "AEG-CRED-003",
+      "name": "Сохранение кустов реестра",
+      "severity": "high",
+      "score": 55,
+      "scope": "strings",
+      "description": "reg save SAM/SYSTEM/SECURITY — подготовка к краже хешей.",
+      "technique": "T1003.002",
+      "tags": ["credentials"],
+      "all": ["regex:(?i)reg(?:\\.exe)?\\s+save[^\\n]{0,60}(?:sam|system|security)"]
+    },
+    {
+      "id": "AEG-NET-001",
+      "name": "Telegram Bot API",
+      "severity": "high",
+      "score": 50,
+      "scope": "strings",
+      "description": "api.telegram.org/bot<token> часто используют для управления и выгрузки данных.",
+      "technique": "T1102",
+      "tags": ["c2", "exfiltration"],
+      "all": ["regex:(?i)api\\.telegram\\.org/bot[0-9]+:"]
+    },
+    {
+      "id": "AEG-NET-002",
+      "name": "Discord webhook",
+      "severity": "high",
+      "score": 50,
+      "scope": "strings",
+      "description": "Вебхук Discord — популярный канал выгрузки украденных данных.",
+      "technique": "T1102",
+      "tags": ["c2", "exfiltration"],
+      "any": ["string:discord.com/api/webhooks", "string:discordapp.com/api/webhooks"]
+    },
+    {
+      "id": "AEG-NET-003",
+      "name": "Туннель для скрытого доступа",
+      "severity": "medium",
+      "score": 35,
+      "scope": "strings",
+      "description": "ngrok / trycloudflare / serveo обходят NAT и скрывают сервер.",
+      "technique": "T1090",
+      "tags": ["c2"],
+      "any": ["string:ngrok.io", "string:trycloudflare.com", "string:serveo.net"]
+    },
+    {
+      "id": "AEG-NET-004",
+      "name": "Сырой Pastebin",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "pastebin.com/raw используют для доставки конфигураций и скриптов.",
+      "technique": "T1102",
+      "tags": ["c2"],
+      "all": ["string:pastebin.com/raw"]
+    },
+    {
+      "id": "AEG-NET-005",
+      "name": "URL с IP-адресом",
+      "severity": "low",
+      "score": 22,
+      "scope": "strings",
+      "description": "Прямой IP в URL обходит доменные репутационные проверки.",
+      "technique": "T1071.001",
+      "tags": ["network"],
+      "all": ["regex:(?i)https?://\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d+)?/"]
+    },
+    {
+      "id": "AEG-RANS-001",
+      "name": "Текст записки вымогателя",
+      "severity": "high",
+      "score": 60,
+      "scope": "strings",
+      "description": "Фразы о зашифрованных файлах и восстановлении за выкуп.",
+      "technique": "T1486",
+      "tags": ["ransomware"],
+      "any": [
+        "string:your files have been encrypted",
+        "string:all your files are encrypted",
+        "string:your files are encrypted",
+        "string:recover your files",
+        "string:readme_for_decrypt"
+      ]
+    },
+    {
+      "id": "AEG-RANS-002",
+      "name": "Адрес .onion",
+      "severity": "medium",
+      "score": 40,
+      "scope": "strings",
+      "description": "Ссылка на скрытый сервис Tor характерна для панелей вымогателей.",
+      "technique": "T1090.003",
+      "tags": ["tor", "ransomware"],
+      "all": ["regex:(?i)\\b[a-z2-7]{16}\\.onion\\b"]
+    },
+    {
+      "id": "AEG-RANS-003",
+      "name": "Проверка на виртуальную машину",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "Поиск VBox/VMware/Sandboxie — анти-анализ в песочнице.",
+      "technique": "T1497.001",
+      "tags": ["anti-analysis"],
+      "any": ["string:vboxservice", "string:vmwaretray", "string:sandboxie"]
+    },
+    {
+      "id": "AEG-EVAS-001",
+      "name": "Длинный Base64-блок",
+      "severity": "low",
+      "score": 18,
+      "scope": "strings",
+      "description": "Большой base64-блок может содержать закодированную вторую стадию.",
+      "technique": "T1027",
+      "tags": ["obfuscation"],
+      "all": ["regex:[A-Za-z0-9+/]{200,}={0,2}"]
+    },
+    {
+      "id": "AEG-EVAS-002",
+      "name": "Right-to-left override",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "Символ U+202E переворачивает отображаемое имя файла.",
+      "technique": "T1036.002",
+      "tags": ["masquerading"],
+      "all": ["regex:\u202e"]
+    },
+    {
+      "id": "AEG-EVAS-003",
+      "name": "Скрытие файла через attrib",
+      "severity": "low",
+      "score": 20,
+      "scope": "strings",
+      "description": "attrib +h прячет файл от пользователя.",
+      "technique": "T1564.001",
+      "tags": ["stealth"],
+      "all": ["regex:(?i)attrib(?:\\.exe)?[^\\n]{0,40}\\+h"]
+    },
+    {
+      "id": "AEG-SCR-001",
+      "name": "Рефлексивная загрузка кода",
+      "severity": "medium",
+      "score": 40,
+      "scope": "strings",
+      "description": "VirtualAlloc/HeapAlloc рядом с LoadLibrary/GetProcAddress — ручная загрузка DLL.",
+      "technique": "T1620",
+      "tags": ["injection"],
+      "all": ["regex:(?i)(?:virtualalloc|heapalloc)[^\\n]{0,100}(?:loadlibrary|getprocaddress)"]
+    },
+    {
+      "id": "AEG-SCR-002",
+      "name": "Обратный шелл",
+      "severity": "medium",
+      "score": 30,
+      "scope": "strings",
+      "description": "Сетевой сокет рядом с cmd.exe — признак удалённого доступа.",
+      "technique": "T1059",
+      "tags": ["backdoor"],
+      "all": ["regex:(?i)(?:socket|connect)[^\\n]{0,100}cmd\\.exe"]
+    }
+  ]
+}
