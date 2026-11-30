@@ -48,7 +48,7 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --console --name aegis-cli `
             --add-data "signatures;signatures" `
             --collect-submodules aegis `
-            aegis\__main__.py
+            run_cli.py
 
       - name: Package
         run: |

@@ -42,5 +42,5 @@ if errorlevel 1 (
 echo.
 echo Build complete: dist\Aegis\Aegis.exe
 echo Optional CLI build:
-echo   python -m PyInstaller --onefile --console --name aegis-cli --add-data "signatures;signatures" aegis\__main__.py
+echo   python -m PyInstaller --onefile --console --name aegis-cli --add-data "signatures;signatures" run_cli.py
 endlocal
