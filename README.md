@@ -1,5 +1,10 @@
 # Aegis — Endpoint Guard
 
+[![CI](https://github.com/vscode228/aegis-antivirus/actions/workflows/ci.yml/badge.svg)](https://github.com/vscode228/aegis-antivirus/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vscode228/aegis-antivirus)](https://github.com/vscode228/aegis-antivirus/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22C55E.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-22D3EE.svg)](pyproject.toml)
+
 **Aegis** — десктопный антивирус и лёгкий EDR для Windows: статический анализ файлов,
 эвристики PE, YAML-подобные JSON-правила, карантин, мониторинг папок, история
 сканирований и отчёты. Написан на Python, работает без сторонних зависимостей,
@@ -36,6 +41,15 @@
 | История | Настройки |
 | --- | --- |
 | ![History](docs/screenshots/history.png) | ![Settings](docs/screenshots/settings.png) |
+
+## Скачать
+
+Готовые сборки — на странице [Releases](https://github.com/vscode228/aegis-antivirus/releases/latest):
+
+- **Aegis-windows.zip** — портативная GUI-версия (`Aegis.exe`), распаковать и запустить;
+- **aegis-cli.exe** — автономный CLI одним файлом.
+
+Установка не требуется, права администратора не нужны.
 
 ## Быстрый старт
 
