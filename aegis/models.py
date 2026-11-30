@@ -68,9 +68,9 @@ class FileScan:
 
     @property
     def name(self) -> str:
-        import os
-
-        return os.path.basename(self.path.rstrip("\\/")) or self.path
+        # Paths in scan results may be Windows-style even on a POSIX host (tests,
+        # reports produced elsewhere), so accept both separators.
+        return self.path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or self.path
 
     def top_finding(self) -> Finding | None:
         if not self.findings:

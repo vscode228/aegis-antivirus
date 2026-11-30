@@ -701,7 +701,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_streams() -> None:
+    """Avoid UnicodeEncodeError when output is piped on a non-UTF-8 locale."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            if stream.isatty():
+                reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
