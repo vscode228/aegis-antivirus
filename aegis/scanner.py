@@ -649,9 +649,25 @@ class Scanner:
 
 
 def combine_score(findings: Iterable[Finding]) -> int:
-    """Strongest finding plus a dampened contribution from the rest."""
-    scores = sorted((f.score for f in findings if f.score > 0), reverse=True)
+    """Strongest finding plus a bounded contribution from the rest.
+
+    Informational findings never raise the score. A pile of tiny contextual
+    hits (unsigned file, TLS callback, network imports, ...) is capped so a
+    normal application cannot become "suspicious" by accumulation alone.
+    """
+    scores = sorted(
+        (
+            finding.score
+            for finding in findings
+            if finding.score > 0 and finding.severity != "info"
+        ),
+        reverse=True,
+    )
     if not scores:
         return 0
-    total = scores[0] + sum(scores[1:]) * 0.35
-    return min(100, int(round(total)))
+    head = scores[0]
+    strong = [score for score in scores[1:] if score >= 15]
+    weak = [score for score in scores[1:] if score < 15]
+    bonus = sum(strong) * 0.35 + min(10.0, sum(weak) * 0.2)
+    bonus = min(30.0, bonus)
+    return min(100, int(round(head + bonus)))

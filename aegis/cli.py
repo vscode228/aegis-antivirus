@@ -37,6 +37,14 @@ from .scanner import (
     default_quick_targets,
 )
 from .signatures import SignatureStore
+from .system_audit import (
+    CATEGORY_LABELS,
+    COLLECTORS,
+    RISK_ORDER,
+    audit_system,
+    default_audit_path,
+    write_audit_report,
+)
 
 VERDICT_ICON = {
     "malicious": "!!",
@@ -534,6 +542,63 @@ def cmd_signatures(args: argparse.Namespace) -> int:
     return 0 if not stats["errors"] else 1
 
 
+RISK_LABELS = {
+    "critical": "критично",
+    "high": "высоко",
+    "medium": "средне",
+    "low": "низко",
+}
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    report = audit_system(categories=args.categories or None)
+    if args.report is not None:
+        path = args.report or default_audit_path()
+        written = write_audit_report(path, report)
+        if not args.json:
+            print(f"Отчёт сохранён: {written}")
+
+    if args.json:
+        _json(report.to_dict())
+    else:
+        items = report.filtered(
+            min_risk=args.min_risk, categories=args.categories or None
+        )
+        rows = [
+            [
+                RISK_LABELS.get(item.risk, item.risk),
+                item.category_label,
+                _short(item.name, 34),
+                _short(item.command, 62),
+                _short(item.location, 48),
+            ]
+            for item in items
+        ]
+        if rows:
+            print(
+                _table(
+                    ["Риск", "Категория", "Элемент", "Команда / путь", "Источник"],
+                    rows,
+                )
+            )
+        else:
+            print("Подозрительных элементов не найдено.")
+        print()
+        print(report.summary_text())
+        for item in items:
+            if item.issues:
+                print(f"  · {item.name}: {'; '.join(item.issues)}")
+        if report.errors:
+            print("Ошибки чтения:")
+            for error in report.errors:
+                print(f"  ! {error}")
+
+    if args.fail_on == "none":
+        return 0
+    floor = RISK_ORDER[args.fail_on]
+    return 1 if RISK_ORDER.get(report.highest_risk, 0) >= floor else 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, str, str]] = []
 
@@ -657,6 +722,38 @@ def build_parser() -> argparse.ArgumentParser:
     processes.add_argument("--json", action="store_true")
     processes.add_argument("--verbose", action="store_true")
 
+    audit = sub.add_parser(
+        "audit", help="аудит автозапуска, служб, задач и настроек защиты"
+    )
+    audit.add_argument(
+        "--category",
+        dest="categories",
+        action="append",
+        choices=sorted(COLLECTORS),
+        help="проверить только выбранные категории (можно несколько раз)",
+    )
+    audit.add_argument(
+        "--min-risk",
+        choices=["low", "medium", "high", "critical"],
+        default="low",
+        help="показывать элементы не ниже указанного риска",
+    )
+    audit.add_argument(
+        "--fail-on",
+        choices=["none", "high", "critical"],
+        default="none",
+        help="код возврата 1 при находке указанного уровня",
+    )
+    audit.add_argument(
+        "--report",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="сохранить JSON-отчёт (по умолчанию в каталог отчётов)",
+    )
+    audit.add_argument("--json", action="store_true", help="машиночитаемый вывод")
+
     quarantine = sub.add_parser("quarantine", help="управление карантином")
     qsub = quarantine.add_subparsers(dest="qaction", required=True)
     qsub.add_parser("list", help="показать элементы")
@@ -727,6 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         "scan": cmd_scan,
         "watch": cmd_watch,
         "processes": cmd_processes,
+        "audit": cmd_audit,
         "quarantine": cmd_quarantine,
         "allow": cmd_allow,
         "history": cmd_history,

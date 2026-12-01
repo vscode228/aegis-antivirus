@@ -80,8 +80,8 @@ class DashboardPage(BasePage):
         )
         self.hero_sub.pack(anchor="w", pady=(5, 0))
 
-        buttons = tk.Frame(row, bg=COLORS["surface"])
-        buttons.pack(side="right", anchor="e")
+        buttons = tk.Frame(hero.body, bg=COLORS["surface"])
+        buttons.pack(anchor="w", pady=(12, 0))
         ttk.Button(
             buttons,
             text="Быстрая",
@@ -99,6 +99,12 @@ class DashboardPage(BasePage):
             text="Процессы",
             style="Ghost.TButton",
             command=lambda: self.app.show_page("processes"),
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            buttons,
+            text="Аудит",
+            style="Ghost.TButton",
+            command=lambda: self.app.show_page("audit"),
         ).pack(side="left")
 
         stats = tk.Frame(wrap, bg=COLORS["bg"])

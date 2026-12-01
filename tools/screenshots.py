@@ -1,6 +1,11 @@
-"""Seed a demo database and capture GUI screenshots for the README.
+"""Capture GUI screenshots from real, clean scans.
 
 Run from the project root:  python tools/screenshots.py
+
+The script creates a temporary folder of harmless documents, scans it with the
+real engine and photographs the resulting UI. No threat data is fabricated:
+every counter and table row in the screenshots comes from an actual scan or
+from the live monitor watching that folder.
 """
 
 from __future__ import annotations
@@ -17,180 +22,68 @@ sys.path.insert(0, str(ROOT))
 
 from PIL import ImageGrab  # noqa: E402
 
-from aegis.db import Storage  # noqa: E402
 from aegis.gui.app import AegisApp  # noqa: E402
-from aegis.models import FileScan, Finding  # noqa: E402
-from aegis.monitor import FileEvent  # noqa: E402
-from aegis.quarantine import Quarantine  # noqa: E402
+from aegis.scanner import ScanOptions  # noqa: E402
 
 OUT = ROOT / "docs" / "screenshots"
 
+# A tiny, valid 1x1 transparent PNG so the scan folder looks realistic.
+PNG_BYTES = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+    "890000000d49444154789c6360000000020001e221bc330000000049454e44ae"
+    "426082"
+)
 
-def _finding(rule_id: str, name: str, severity: str, score: int, technique: str = "") -> dict:
-    return Finding(
-        rule_id=rule_id,
-        name=name,
-        severity=severity,
-        score=score,
-        description="",
-        evidence="",
-        technique=technique,
-    ).to_dict()
+BENIGN_FILES = {
+    "notes.txt": (
+        "Aegis sample folder\n"
+        "===================\n\n"
+        "These files are harmless documents used to show a clean scan.\n"
+    ),
+    "readme.md": (
+        "# Sample project\n\n"
+        "A small folder of ordinary text documents.\n\n"
+        "- notes\n"
+        "- reports\n"
+        "- configuration\n"
+    ),
+    "report.csv": (
+        "product,quantity,price\n"
+        "notebook,12,4.50\n"
+        "pen,40,1.20\n"
+        "folder,6,2.00\n"
+    ),
+    "contacts.csv": (
+        "name,team,office\n"
+        "Alex,Design,Berlin\n"
+        "Maria,Support,Lisbon\n"
+    ),
+    "data.json": '{\n  "app": "aegis",\n  "mode": "sample",\n  "clean": true\n}\n',
+    "config.json": '{\n  "theme": "dark",\n  "language": "ru",\n  "checks": 4\n}\n',
+    "changelog.txt": (
+        "1.1.0\n"
+        "- system posture audit\n"
+        "- fewer false positives\n"
+    ),
+    "summary.md": (
+        "# Weekly summary\n\n"
+        "Everything looks normal. No actions are required.\n"
+    ),
+    "holiday.txt": "Office is closed on Friday.\n",
+    "invoices.csv": "id,amount,status\n1001,240.00,paid\n1002,90.00,open\n",
+}
 
 
-def seed(db_path: Path, quarantine_dir: Path) -> Storage:
-    storage = Storage(db_path)
-    now = time.time()
-
-    scan_id = storage.add_scan(r"C:\Users\demo\Downloads", "quick")
-    storage.finish_scan(
-        scan_id,
-        files=1842,
-        detections=3,
-        suspicious=7,
-        errors=2,
-        skipped=14,
-        status="done",
-    )
-    storage._exec("UPDATE scans SET started_at=? WHERE id=?", (now - 720, scan_id))
-
-    threats = [
-        (
-            r"C:\Users\demo\Downloads\invoice_2026.pdf.exe",
-            "Trojan:Win32/FakeInvoice",
-            "malicious",
-            96,
-            _finding("AEG-PE-003", "Двойное расширение и PE-файл", "critical", 45, "T1036.007"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\svchost_update.exe",
-            "Backdoor:Win32/Agent",
-            "malicious",
-            91,
-            _finding("AEG-PE-006", "Подозрительное имя системного процесса", "high", 40, "T1036.005"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\crack_photoshop.exe",
-            "HackTool:Win32/Keygen",
-            "malicious",
-            88,
-            _finding("AEG-PE-009", "Упакованный исполняемый файл", "high", 38, "T1027.002"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\update.ps1",
-            "PowerShell с закодированной командой",
-            "suspicious",
-            68,
-            _finding("AEG-CMD-001", "PowerShell с закодированной командой", "high", 45, "T1059.001"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\run.bat",
-            "Скрипт с удалённой загрузкой",
-            "suspicious",
-            61,
-            _finding("AEG-CMD-004", "Загрузка из сети через certutil", "high", 40, "T1105"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\helper.js",
-            "Обфусцированный JavaScript",
-            "suspicious",
-            52,
-            _finding("AEG-SCR-003", "Обфусцированный JavaScript", "medium", 32, "T1027"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\chrome_update.exe",
-            "Подозрительная подпись PE",
-            "suspicious",
-            47,
-            _finding("AEG-PE-012", "PE без цифровой подписи", "medium", 22, "T1553.002"),
-        ),
-        (
-            r"C:\Users\demo\Downloads\setup.tmp",
-            "Высокая энтропия данных",
-            "suspicious",
-            43,
-            _finding("AEG-ENT-001", "Высокая энтропия содержимого", "medium", 28, "T1027"),
-        ),
-    ]
-    for index, (path, signature, verdict, score, finding) in enumerate(threats):
-        storage.add_result(
-            scan_id,
-            {
-                "path": path,
-                "name": os.path.basename(path),
-                "size": 240_000 + index * 91_337,
-                "mtime": now - index * 1800,
-                "sha256": "a" * 63 + format(index, "x"),
-                "sha1": "b" * 39 + format(index, "x"),
-                "md5": "c" * 31 + format(index, "x"),
-                "verdict": verdict,
-                "score": score,
-                "findings": [finding],
-                "signature": signature,
-                "pe": {"valid": True, "machine": "x86-64", "signed": False},
-            },
-        )
-    for index in range(6):
-        storage.add_result(
-            scan_id,
-            {
-                "path": rf"C:\Users\demo\Downloads\document_{index}.pdf",
-                "name": f"document_{index}.pdf",
-                "size": 80_000 + index * 12_000,
-                "mtime": now - 3600 - index,
-                "verdict": "clean",
-                "score": 0,
-            },
-        )
-
-    old_scan = storage.add_scan(r"C:\Users\demo\Desktop", "folder")
-    storage.finish_scan(
-        old_scan,
-        files=320,
-        detections=0,
-        suspicious=1,
-        errors=0,
-        skipped=3,
-        status="done",
-    )
-    storage._exec("UPDATE scans SET started_at=? WHERE id=?", (now - 86_400, old_scan))
-
-    full_scan = storage.add_scan("C:\\", "full")
-    storage.finish_scan(
-        full_scan,
-        files=98_234,
-        detections=0,
-        suspicious=0,
-        errors=5,
-        skipped=210,
-        status="done",
-    )
-    storage._exec("UPDATE scans SET started_at=? WHERE id=?", (now - 3 * 86_400, full_scan))
-
-    quarantine = Quarantine(storage, quarantine_dir)
-    for index, (path, signature, verdict, score, finding) in enumerate(threats[:3]):
-        sample = quarantine_dir.parent / f"sample_{index}.exe"
-        sample.write_bytes(b"MZ" + os.urandom(2048) + signature.encode())
-        quarantine.quarantine_file(
-            sample,
-            threat_name=signature,
-            severity="high",
-            findings=[finding],
-            note="demo",
-        )
-
-    events = [
-        ("Мониторинг запущен: 2 папок", "info", "monitor"),
-        ("Найдена угроза: invoice_2026.pdf.exe", "error", "scan"),
-        ("Файл перемещён в карантин: Trojan:Win32/FakeInvoice", "warning", "quarantine"),
-        ("Быстрая проверка завершена: 1842 файлов", "success", "scan"),
-        ("Сигнатуры перезагружены: 40 правил", "info", "signatures"),
-        ("Подозрительный файл: update.ps1", "warning", "scan"),
-    ]
-    for message, level, category in events:
-        storage.log_event(message, level, category)
-
-    return storage
+def build_sample_folder(base: Path) -> Path:
+    folder = base / "Documents"
+    (folder / "reports").mkdir(parents=True, exist_ok=True)
+    for name, text in BENIGN_FILES.items():
+        target = folder / name
+        if name.endswith(".csv") and name in ("report.csv", "invoices.csv"):
+            target = folder / "reports" / name
+        target.write_text(text, encoding="utf-8")
+    (folder / "photo.png").write_bytes(PNG_BYTES)
+    return folder
 
 
 def capture(app: AegisApp, name: str) -> None:
@@ -209,57 +102,50 @@ def capture(app: AegisApp, name: str) -> None:
 
 def main() -> None:
     temp = Path(tempfile.mkdtemp(prefix="aegis-shots-"))
-    db_path = temp / "demo.db"
-    storage = seed(db_path, temp / "quarantine")
-    storage.close()
+    folder = build_sample_folder(temp)
 
-    app = AegisApp(db_path=db_path)
+    app = AegisApp(db_path=temp / "screenshots.db")
     app.attributes("-topmost", True)
     app.lift()
 
-    # Fill the scan results table with demo rows.
-    scan_page = app.pages["scan"]
-    for path, signature, verdict, score, finding in [
-        (r"C:\Users\demo\Downloads\invoice_2026.pdf.exe", "Trojan:Win32/FakeInvoice", "malicious", 96, _finding("AEG-PE-003", "Двойное расширение и PE-файл", "critical", 45, "T1036.007")),
-        (r"C:\Users\demo\Downloads\svchost_update.exe", "Backdoor:Win32/Agent", "malicious", 91, _finding("AEG-PE-006", "Подозрительное имя системного процесса", "high", 40, "T1036.005")),
-        (r"C:\Users\demo\Downloads\update.ps1", "PowerShell с закодированной командой", "suspicious", 68, _finding("AEG-CMD-001", "PowerShell с закодированной командой", "high", 45, "T1059.001")),
-        (r"C:\Users\demo\Downloads\run.bat", "Скрипт с удалённой загрузкой", "suspicious", 61, _finding("AEG-CMD-004", "Загрузка из сети через certutil", "high", 40, "T1105")),
-    ]:
-        scan_page.table.add(
-            [
-                "Угроза" if verdict == "malicious" else "Подозрительный",
-                score,
-                path,
-                signature,
-                finding["technique"],
-            ],
-            tags=(verdict,),
-        )
-    scan_page.counter_label.configure(text="Файлов: 1842 · угроз: 3 · подозрительных: 7")
-    scan_page.current_label.configure(text=r"C:\Users\demo\Downloads\invoice_2026.pdf.exe")
-    scan_page.summary_label.configure(
-        text="Скан #1 завершён · файлов: 1842 · угроз: 3 · подозрительных: 7 · ошибок: 2 · 00:01:24"
+    # Real clean scan of the sample folder.
+    options = ScanOptions.from_settings(
+        app.app_config.settings,
+        auto_quarantine=False,
+        use_cache=False,
+        scan_archives=False,
+    )
+    collected: list[tuple[int, str, object]] = []
+    summary = app.scanner.scan_paths(
+        [str(folder)],
+        options,
+        progress=lambda index, path, result: collected.append((index, path, result)),
+        kind="folder",
+        target_label=str(folder),
     )
 
-    monitor_page = app.pages["monitor"]
-    for index, (path, signature, verdict, score, finding) in enumerate(
-        [
-            (r"C:\Users\demo\Downloads\update.ps1", "PowerShell с закодированной командой", "suspicious", 68, _finding("AEG-CMD-001", "PowerShell с закодированной командой", "high", 45, "T1059.001")),
-            (r"C:\Users\demo\Downloads\report.pdf", "", "clean", 0, None),
-            (r"C:\Users\demo\Downloads\invoice_2026.pdf.exe", "Trojan:Win32/FakeInvoice", "malicious", 96, _finding("AEG-PE-003", "Двойное расширение и PE-файл", "critical", 45, "T1036.007")),
-        ]
-    ):
-        result = FileScan(
-            path=path,
-            size=240_000,
-            verdict=verdict,
-            score=score,
-            signature=signature,
-            findings=[Finding(**finding)] if finding else [],
-        )
-        event = FileEvent(path=path, kind="created", size=240_000, mtime=time.time())
-        monitor_page.on_monitor_result((event, result))
+    scan_page = app.pages["scan"]
+    scan_page.mode_var.set("Папка")
+    scan_page._mode_changed()
+    scan_page.target_var.set(str(folder))
+    scan_page.table.clear()
+    for item in collected:
+        scan_page.on_progress(item)
+    scan_page.on_done(summary)
 
+    # Point the monitor at the same folder and let it observe a real event.
+    monitor_page = app.pages["monitor"]
+    monitor_page.paths = [str(folder)]
+    monitor_page.path_list.delete(0, "end")
+    monitor_page.path_list.insert("end", str(folder))
+    monitor_page.start()
+
+    def add_live_file() -> None:
+        (folder / "new-note.txt").write_text(
+            "A file created while the monitor is watching.\n", encoding="utf-8"
+        )
+
+    app.after(500, add_live_file)
     app.set_status("Готово", "muted")
 
     pages = [
@@ -276,20 +162,25 @@ def main() -> None:
 
     def step() -> None:
         if state["index"] >= len(pages):
+            monitor_page.stop(silent=True)
             app.destroy()
             return
         page_name, shot_name = pages[state["index"]]
         app.show_page(page_name)
         if page_name == "history":
             history = app.pages["history"]
+            history.refresh()
             children = history.table.tree.get_children()
             if children:
                 history.table.tree.selection_set(children[0])
                 history._on_select()
         if page_name == "processes":
             app.after(1800, lambda: finish(shot_name))
+        elif page_name == "monitor":
+            # Give the monitor time to poll and scan the new file.
+            app.after(3200, lambda: finish(shot_name))
         else:
-            app.after(600, lambda: finish(shot_name))
+            app.after(700, lambda: finish(shot_name))
 
     def finish(shot_name: str) -> None:
         capture(app, shot_name)

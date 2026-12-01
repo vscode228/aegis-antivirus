@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import unittest
 
-from aegis.engine.heuristics import evaluate_file, evaluate_process
+from aegis.engine.heuristics import (
+    GENERIC_PE_HITS,
+    evaluate_file,
+    evaluate_process,
+)
 from tests.helpers import build_pe
 
 
@@ -99,6 +103,40 @@ class FileHeuristicTests(unittest.TestCase):
         hits = evaluate_file(r"C:\Users\demo\sample.exe", pe=pe)
         self.assertIn("HEUR-UNSIGNED", ids(hits))
         self.assertNotIn("HEUR-NO-IMPORTS", ids(hits))
+
+    def _shim_pe(self) -> dict:
+        # Microsoft compatibility shims import injection, keylogging and
+        # service APIs; the same imports in an unknown binary are suspicious.
+        return {
+            "valid": True,
+            "sections": [],
+            "signed": True,
+            "timestamp": 1,
+            "import_count": 6,
+            "imports": {
+                "kernel32.dll": [
+                    "VirtualAllocEx",
+                    "WriteProcessMemory",
+                    "CreateRemoteThread",
+                ],
+                "user32.dll": ["SetWindowsHookExW", "GetAsyncKeyState", "SendInput"],
+            },
+        }
+
+    def test_signed_system_component_generic_hits_are_informational(self) -> None:
+        hits = evaluate_file(
+            r"C:\Windows\System32\AcGenral.dll", pe=self._shim_pe()
+        )
+        self.assertTrue(hits)
+        for hit in hits:
+            self.assertIn(hit.rule_id, GENERIC_PE_HITS, hit.rule_id)
+            self.assertEqual(hit.score, 0, hit.rule_id)
+            self.assertEqual(hit.severity, "info", hit.rule_id)
+
+    def test_signed_component_outside_system_dirs_is_still_scored(self) -> None:
+        hits = evaluate_file(r"C:\Users\demo\implant.exe", pe=self._shim_pe())
+        self.assertIn("HEUR-INJECTION", ids(hits))
+        self.assertTrue(any(hit.score > 0 for hit in hits))
 
 
 class ProcessHeuristicTests(unittest.TestCase):

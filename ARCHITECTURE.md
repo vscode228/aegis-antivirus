@@ -34,8 +34,9 @@ aegis CLI ──┘                                   │
 | `aegis/monitor.py` | Опрос каталогов, стабилизация событий, callback |
 | `aegis/processes.py` | Перечисление процессов и их образов |
 | `aegis/report.py` | HTML/JSON-отчёты, форматирование |
-| `aegis/cli.py` | 11 команд, коды возврата, JSON-вывод |
-| `aegis/gui/` | Тёмная тема, виджеты, 8 страниц, диспетчер очереди |
+| `aegis/system_audit.py` | Аудит автозапуска, служб, задач, hosts, прокси и защитных настроек |
+| `aegis/cli.py` | 12 команд, коды возврата, JSON-вывод |
+| `aegis/gui/` | Тёмная тема, виджеты, 9 страниц, диспетчер очереди |
 | `aegis/engine/` | Чистые функции анализа (без БД и побочных эффектов) |
 
 ## Поток сканирования
@@ -54,8 +55,11 @@ aegis CLI ──┘                                   │
    - PE: парсер + эвристики (`engine/pe.py`, `engine/heuristics.py`);
    - ZIP: traversal, бомбы, вложенные exe (`engine/archive.py`);
    - строки и IOC (`engine/strings.py`: `extract_strings`, `extract_iocs`).
-6. **Скоринг** — `combine_score()`: максимум + бонус за несколько находок,
-   ограничение 100. Порог `>= malicious_threshold` (70) и `>= suspicious_threshold` (40).
+6. **Скоринг** — `combine_score()`: сильнейшая находка + ограниченный бонус
+   (не более 30), информационные находки не учитываются. Широкие API-проверки
+   для подписанных файлов из системных каталогов понижаются до `info/0`, чтобы
+   не давать ложных срабатываний. Порог `>= malicious_threshold` (70) и
+   `>= suspicious_threshold` (40).
 7. **Побочные эффекты** — запись результата, кэша, события; опционально карантин.
 8. **Итог** — `ScanSummary` со статусом `done`/`cancelled`, счётчиками и путём отчёта.
 
@@ -103,6 +107,15 @@ SQLite в WAL-режиме, одно соединение на поток (`thre
 удаляется только после успешной записи и проверки. `verify()` пересчитывает хэш
 после деобфускации.
 
+## Аудит системы
+
+`system_audit.py` — набор коллекторов только для чтения: реестр (`Run`,
+`RunOnce`, AppInit, Winlogon), Startup-папки, авто-службы, XML-файлы
+планировщика (с fallback на `Get-ScheduledTask`), `hosts`, прокси, Defender,
+брандмауэр и UAC. `evaluate_entry()` оценивает команду и расположение файла,
+`AuditItem` хранит баллы, риск и причины, `AuditReport` — сводку и JSON-экспорт.
+Ничего не изменяется и не удаляется.
+
 ## GUI
 
 - `theme.py` — палитра, шрифты, стили ttk, `rowheight=27`.
@@ -110,7 +123,8 @@ SQLite в WAL-режиме, одно соединение на поток (`thre
   `SectionHeader`, `draw_shield`.
 - `app.py` — окно, боковая навигация, очередь задач из рабочих потоков в Tk
   (`after`-поллинг), закрытие с подтверждением.
-- `pages/*` — Dashboard, Scan, Processes, History, Quarantine, Monitor, Settings, About.
+- `pages/*` — Dashboard, Scan, Processes, Audit, History, Quarantine, Monitor,
+  Settings, About.
 
 Долгие операции выполняются в потоках; UI обновляется только в главном потоке
 через `app.post(...)`.

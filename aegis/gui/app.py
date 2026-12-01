@@ -24,6 +24,7 @@ NAV = [
     ("dashboard", "◉", "Обзор"),
     ("scan", "◎", "Сканирование"),
     ("processes", "▤", "Процессы"),
+    ("audit", "▥", "Аудит системы"),
     ("monitor", "◈", "Мониторинг"),
     ("quarantine", "▣", "Карантин"),
     ("history", "◷", "История"),
@@ -39,6 +40,8 @@ DISPATCH = {
     "proc_error": ("processes", "on_error"),
     "proc_scan_progress": ("processes", "on_scan_progress"),
     "proc_scan_done": ("processes", "on_scan_done"),
+    "audit_done": ("audit", "on_done"),
+    "audit_error": ("audit", "on_error"),
     "monitor_result": ("monitor", "on_monitor_result"),
     "monitor_error": ("monitor", "on_monitor_error"),
 }

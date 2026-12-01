@@ -9,7 +9,7 @@ maps cleanly.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +56,43 @@ SYSTEM32 = r"\windows\system32"
 SYSWOW64 = r"\windows\syswow64"
 
 RLO = "\u202e"
+
+# Broad API surface checks are useful for unknown binaries but fire constantly
+# on signed Windows components (compatibility shims, browser engines, ...).
+GENERIC_PE_HITS = {
+    "HEUR-INJECTION",
+    "HEUR-KEYLOG",
+    "HEUR-CRYPTO",
+    "HEUR-NETWORK",
+    "HEUR-DROPPER",
+    "HEUR-SERVICE",
+    "HEUR-PRIVILEGE",
+    "HEUR-ANTIDEBUG",
+    "HEUR-SCREEN",
+    "HEUR-MULTI-NET",
+    "HEUR-UNSIGNED",
+    "HEUR-NO-TIMESTAMP",
+    "HEUR-ENTROPY",
+    "HEUR-OVERLAY",
+    "HEUR-TLS",
+    "HEUR-VIRTUAL-SECTION",
+    "HEUR-TINY-PE",
+}
+
+TRUSTED_DIRS = (
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "\\windows\\winsxs\\",
+    "\\program files\\",
+    "\\program files (x86)\\",
+)
+
+
+def _trusted_signed(path: str, pe: dict[str, Any] | None) -> bool:
+    if not pe or not pe.get("valid") or not pe.get("signed"):
+        return False
+    normalized = path.lower().replace("/", "\\")
+    return any(part in normalized for part in TRUSTED_DIRS)
 
 
 @dataclass(frozen=True)
@@ -156,8 +193,8 @@ def evaluate_file(
             _hit(
                 "HEUR-HIDDEN",
                 "Скрытый исполняемый файл",
-                "low",
-                8,
+                "info",
+                0,
                 "У файла установлен атрибут «скрытый».",
                 name,
                 "T1564.001",
@@ -206,25 +243,25 @@ def evaluate_file(
             )
         )
     max_entropy = float(pe.get("max_section_entropy") or 0.0)
-    if max_entropy >= 7.5:
+    if max_entropy >= 7.7:
         hits.append(
             _hit(
                 "HEUR-ENTROPY",
                 "Очень высокая энтропия секции",
                 "medium",
-                18,
+                15,
                 "Секция выглядит сжатой или зашифрованной.",
                 f"{max_entropy:.2f} бит/байт",
                 "T1027.002",
             )
         )
-    elif max_entropy >= 7.2:
+    elif max_entropy >= 7.4:
         hits.append(
             _hit(
                 "HEUR-ENTROPY",
                 "Повышенная энтропия секции",
                 "low",
-                9,
+                6,
                 "Секция может содержать сжатые или зашифрованные данные.",
                 f"{max_entropy:.2f} бит/байт",
                 "T1027.002",
@@ -237,7 +274,7 @@ def evaluate_file(
                 "HEUR-OVERLAY",
                 "Большой оверлей после секций",
                 "medium",
-                15,
+                10,
                 "Данные после последней секции часто используются для скрытой нагрузки.",
                 f"{overlay} байт",
                 "T1027.009",
@@ -272,8 +309,8 @@ def evaluate_file(
             _hit(
                 "HEUR-TLS",
                 "TLS-callback в PE",
-                "low",
-                8,
+                "info",
+                0,
                 "TLS-callback может выполнять код до точки входа.",
                 "TLS directory",
                 "T1622",
@@ -287,7 +324,7 @@ def evaluate_file(
                 "HEUR-DRIVER-USERDIR",
                 "Драйвер в пользовательской папке",
                 "medium",
-                18,
+                15,
                 "Системный драйвер вне System32 — нетипичное расположение.",
                 path,
                 "T1543.003",
@@ -298,8 +335,8 @@ def evaluate_file(
             _hit(
                 "HEUR-TINY-PE",
                 "Подозрительно маленький PE",
-                "low",
-                8,
+                "info",
+                0,
                 "Очень маленький исполняемый файл часто является загрузчиком.",
                 f"{size} байт",
                 "T1027",
@@ -315,8 +352,8 @@ def evaluate_file(
             _hit(
                 "HEUR-VIRTUAL-SECTION",
                 "Секция без данных в файле",
-                "low",
-                7,
+                "info",
+                0,
                 "Секция создаётся только в памяти — признак распаковки.",
                 ", ".join(virtual_only[:6]),
                 "T1027",
@@ -357,7 +394,7 @@ def evaluate_file(
                 "HEUR-CRYPTO",
                 "Криптографические API",
                 "medium",
-                12,
+                6,
                 "Шифрование файлов или ключей — возможный ransomware.",
                 ", ".join(sorted(CRYPTO_APIS & functions)),
                 "T1486",
@@ -368,8 +405,8 @@ def evaluate_file(
             _hit(
                 "HEUR-NETWORK",
                 "Сетевые API",
-                "low",
-                10,
+                "info",
+                0,
                 "Файл умеет скачивать данные или общаться по сети.",
                 ", ".join(sorted(NETWORK_APIS & functions)[:8]),
                 "T1105",
@@ -381,7 +418,7 @@ def evaluate_file(
                 "HEUR-DROPPER",
                 "Загрузчик: сеть + запуск процесса",
                 "medium",
-                16,
+                14,
                 "Комбинация сетевых и процессных API типична для дропперов.",
                 ", ".join(sorted((EXEC_APIS | NETWORK_APIS) & functions)[:8]),
                 "T1105",
@@ -393,7 +430,7 @@ def evaluate_file(
                 "HEUR-SERVICE",
                 "Создание службы",
                 "medium",
-                14,
+                12,
                 "Файл может закрепляться в системе через службу.",
                 ", ".join(sorted(PERSISTENCE_APIS & functions)),
                 "T1543.003",
@@ -417,7 +454,7 @@ def evaluate_file(
                 "HEUR-PRIVILEGE",
                 "Работа с токенами и привилегиями",
                 "medium",
-                12,
+                10,
                 "Повышение прав через токены процессов.",
                 ", ".join(sorted(PRIVILEGE_APIS & functions)),
                 "T1134",
@@ -429,7 +466,7 @@ def evaluate_file(
                 "HEUR-ANTIDEBUG",
                 "Проверки отладчика",
                 "low",
-                10,
+                6,
                 "Анти-отладочные проверки усложняют анализ.",
                 ", ".join(sorted(ANTIDEBUG_APIS & functions)),
                 "T1622",
@@ -440,8 +477,8 @@ def evaluate_file(
             _hit(
                 "HEUR-SCREEN",
                 "Захват экрана",
-                "low",
-                6,
+                "info",
+                0,
                 "Импорты позволяют снимать содержимое экрана.",
                 ", ".join(sorted(SCREEN_APIS & functions)),
                 "T1113",
@@ -452,8 +489,8 @@ def evaluate_file(
             _hit(
                 "HEUR-MULTI-NET",
                 "Несколько сетевых библиотек",
-                "low",
-                6,
+                "info",
+                0,
                 "Файл использует разные сетевые API одновременно.",
                 "ws2_32 + wininet + urlmon",
                 "T1105",
@@ -465,7 +502,7 @@ def evaluate_file(
                 "HEUR-UNSIGNED",
                 "Исполняемый файл без цифровой подписи",
                 "info",
-                5,
+                0,
                 "Подпись Authenticode отсутствует — это нормально для самосборных программ.",
                 "unsigned",
                 "T1553.001",
@@ -476,13 +513,23 @@ def evaluate_file(
             _hit(
                 "HEUR-NO-TIMESTAMP",
                 "PE без метки времени",
-                "low",
-                5,
+                "info",
+                0,
                 "Нулевая метка компиляции встречается у крафченных бинарников.",
                 "timestamp=0",
                 "T1027",
             )
         )
+    # Signed components in system/Program Files directories are trusted
+    # context: broad API-surface checks stay in the report as informational
+    # detail but never raise the verdict on their own.
+    if _trusted_signed(path, pe):
+        hits = [
+            replace(hit, score=0, severity="info")
+            if hit.rule_id in GENERIC_PE_HITS
+            else hit
+            for hit in hits
+        ]
     return hits
 
 

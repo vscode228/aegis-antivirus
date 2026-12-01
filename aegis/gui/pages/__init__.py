@@ -1,6 +1,7 @@
 """GUI pages for Aegis."""
 
 from .about import AboutPage
+from .audit import AuditPage
 from .dashboard import DashboardPage
 from .history import HistoryPage
 from .monitor import MonitorPage
@@ -13,6 +14,7 @@ PAGE_CLASSES = [
     DashboardPage,
     ScanPage,
     ProcessesPage,
+    AuditPage,
     MonitorPage,
     QuarantinePage,
     HistoryPage,
@@ -22,6 +24,7 @@ PAGE_CLASSES = [
 
 __all__ = [
     "AboutPage",
+    "AuditPage",
     "DashboardPage",
     "HistoryPage",
     "MonitorPage",

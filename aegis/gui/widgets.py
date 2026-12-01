@@ -263,6 +263,7 @@ class DataTable(tk.Frame):
         scroll.pack(side="right", fill="y")
         self.tree.tag_configure("malicious", background=COLORS["red_dim"], foreground="#FCA5A5")
         self.tree.tag_configure("suspicious", background=COLORS["amber_dim"], foreground="#FCD34D")
+        self.tree.tag_configure("medium", background=COLORS["violet_dim"], foreground="#C4B5FD")
         self.tree.tag_configure("clean", background=COLORS["surface"], foreground=COLORS["text"])
         self.tree.tag_configure("error", background=COLORS["surface"], foreground=COLORS["muted"])
         self.tree.tag_configure("muted", background=COLORS["surface"], foreground=COLORS["muted"])
