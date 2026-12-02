@@ -63,18 +63,11 @@
       "name": "Загрузка файла через PowerShell",
       "severity": "high",
       "score": 50,
-      "scope": "any",
+      "scope": "strings",
       "description": "DownloadString / DownloadFile / Invoke-WebRequest / BITS — загрузка второй стадии.",
       "technique": "T1105",
       "tags": ["powershell", "download"],
-      "all": ["regex:(?i)(?:powershell|\\.ps1)"],
-      "any": [
-        "string:downloadstring",
-        "string:downloadfile",
-        "string:invoke-webrequest",
-        "string:start-bitstransfer",
-        "string:net.webclient"
-      ]
+      "all": ["regex:(?i)(?:powershell(?:\\.exe)?[^\\n]{0,200}(?:downloadstring|downloadfile|invoke-webrequest|start-bitstransfer|net\\.webclient)|(?:downloadstring|downloadfile|invoke-webrequest|start-bitstransfer|net\\.webclient)[^\\n]{0,200}powershell)"]
     },
     {
       "id": "AEG-CMD-004",

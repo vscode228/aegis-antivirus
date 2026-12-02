@@ -76,6 +76,61 @@ def _apply_trust_context(
     return adjusted
 
 
+SCRIPT_EXTENSIONS = {
+    ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".hta", ".py", ".pyw",
+}
+POWERSHELL_DOWNLOAD_TOKENS = (
+    "downloadstring",
+    "downloadfile",
+    "invoke-webrequest",
+    "start-bitstransfer",
+    "net.webclient",
+)
+ENCODED_SCRIPT_MARKERS = (
+    "frombase64string",
+    "atob(",
+    "base64,",
+    "-encodedcommand",
+    " -enc ",
+)
+
+
+def _apply_binary_noise_context(
+    findings: list[Finding],
+    *,
+    path: str,
+    data: bytes,
+    pe_valid: bool,
+    strings_text: str,
+) -> list[Finding]:
+    """Drop informational string noise that is meaningless inside binaries.
+
+    Long Base64-looking runs occur in every compiled file (section padding,
+    lookup tables).  The rule stays useful for scripts and command lines, so
+    only suppress it when there is no script/encoding context.
+    """
+    if not findings:
+        return findings
+    suffix = os.path.splitext(path)[1].lower()
+    script_context = suffix in SCRIPT_EXTENSIONS
+    binary_data = pe_valid or b"\x00" in data[:8192]
+    if script_context or not binary_data:
+        return findings
+    lowered = strings_text.lower()
+    if any(marker in lowered for marker in ENCODED_SCRIPT_MARKERS):
+        return findings
+    return [f for f in findings if f.rule_id != "AEG-EVAS-001"]
+
+
+def _powershell_script_context(path: str, strings_text: str) -> bool:
+    """Detect download APIs in an actual PowerShell script file."""
+    if not path.lower().endswith((".ps1", ".psm1")):
+        return False
+    lowered = strings_text.lower()
+    return any(token in lowered for token in POWERSHELL_DOWNLOAD_TOKENS)
+
+
 ProgressCallback = Callable[[int, str, FileScan], None]
 
 
@@ -85,8 +140,8 @@ class ScanOptions:
     max_file_size_mb: int = 128
     deep_analysis_mb: int = 32
     scan_archives: bool = True
-    max_archive_entries: int = 500
-    max_archive_mb: int = 64
+    max_archive_entries: int = 5000
+    max_archive_mb: int = 512
     use_cache: bool = True
     auto_quarantine: bool = False
     follow_symlinks: bool = False
@@ -502,6 +557,27 @@ class Scanner:
                     technique=match.technique,
                 )
             )
+        if _powershell_script_context(path, strings_text) and not any(
+            finding.rule_id == "AEG-CMD-003" for finding in findings
+        ):
+            findings.append(
+                Finding(
+                    rule_id="AEG-CMD-003",
+                    name="Загрузка файла через PowerShell",
+                    severity="high",
+                    score=50,
+                    description="Скрипт PowerShell содержит вызов загрузки второй стадии.",
+                    evidence=os.path.basename(path)[:200],
+                    technique="T1105",
+                )
+            )
+        findings = _apply_binary_noise_context(
+            findings,
+            path=path,
+            data=data,
+            pe_valid=pe_valid,
+            strings_text=strings_text,
+        )
 
         if data and depth < 2:
             try:
@@ -527,7 +603,12 @@ class Scanner:
                     nested = self.scan_bytes(
                         f"{path}!{entry_name}", payload, options, depth=depth + 1
                     )
+                    # Informational nested hits (unsigned, TLS, temp path, ...)
+                    # are expected inside every distribution and would bury
+                    # the real signal.  Keep only scored findings from members.
                     for finding in nested.findings[:10]:
+                        if finding.score <= 0:
+                            continue
                         findings.append(
                             Finding(
                                 rule_id=finding.rule_id,

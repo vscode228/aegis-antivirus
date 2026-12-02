@@ -66,7 +66,8 @@ Guard ──> RealtimeWatcher ──> Scanner
    - хэш-сигнатуры (`SIG-SHA256` / `SIG-SHA1` / `SIG-MD5`);
    - строковые/hex/regex правила (`engine/rules.py`);
    - PE: парсер + эвристики (`engine/pe.py`, `engine/heuristics.py`);
-   - архивы: traversal, бомбы, вложенные exe (`engine/archive.py`);
+   - архивы: traversal, реальные бомбы (экстремальный ratio), агрегированные
+     exe/скрипты, вложенные exe (`engine/archive.py`);
    - документы и письма: PDF, Office, EML, HTML (`engine/content.py`);
    - строки и IOC (`engine/strings.py`: `extract_strings`, `extract_iocs`).
 6. **Скоринг** — `combine_score()`: сильнейшая находка + ограниченный бонус

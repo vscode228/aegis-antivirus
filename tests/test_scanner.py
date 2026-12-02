@@ -13,6 +13,7 @@ from aegis.quarantine import Quarantine
 from aegis.scanner import (
     ScanOptions,
     Scanner,
+    _apply_binary_noise_context,
     _apply_trust_context,
     _trusted_pe_context,
     combine_score,
@@ -304,6 +305,33 @@ class TrustedContextTests(unittest.TestCase):
         )
         self.assertEqual(adjusted[0].severity, "high")
         self.assertEqual(adjusted[0].score, 60)
+
+
+class BinaryNoiseTests(unittest.TestCase):
+    def test_base64_noise_is_suppressed_inside_pe(self) -> None:
+        findings = [
+            Finding("AEG-EVAS-001", "Длинный Base64-блок", "low", 0),
+            Finding("HEUR-WX", "WX", "medium", 18),
+        ]
+        adjusted = _apply_binary_noise_context(
+            findings,
+            path=r"C:\Users\Public\setup.exe",
+            data=b"MZ" + b"\x00" * 64,
+            pe_valid=True,
+            strings_text="00010203040506070809",
+        )
+        self.assertEqual([f.rule_id for f in adjusted], ["HEUR-WX"])
+
+    def test_base64_is_kept_for_encoded_script(self) -> None:
+        findings = [Finding("AEG-EVAS-001", "Длинный Base64-блок", "low", 0)]
+        adjusted = _apply_binary_noise_context(
+            findings,
+            path=r"C:\Users\Public\payload.ps1",
+            data=b"powershell -enc AAAA",
+            pe_valid=False,
+            strings_text="FromBase64String('AAAA')",
+        )
+        self.assertEqual([f.rule_id for f in adjusted], ["AEG-EVAS-001"])
 
 
 if __name__ == "__main__":

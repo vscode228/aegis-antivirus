@@ -54,6 +54,11 @@ SYSTEM_PROCESS_NAMES = {
 }
 SYSTEM32 = r"\windows\system32"
 SYSWOW64 = r"\windows\syswow64"
+# Large desktop applications (Electron, game runtimes, protected installers)
+# routinely contain a W+X section and no classic import table.  These signals
+# stay meaningful but should not approach the suspicious threshold on their
+# own for a multipurpose binary.
+LARGE_FILE_BYTES = 32 * 1024 * 1024
 
 RLO = "\u202e"
 
@@ -205,9 +210,9 @@ def evaluate_file(
             _hit(
                 "HEUR-USER-WRITABLE",
                 "Запуск из пользовательской папки",
-                "low",
-                6,
-                "Исполняемый файл лежит во временной папке или в загрузках.",
+                "info",
+                0,
+                "Файл лежит во временной папке или в загрузках — обычное место для установщиков.",
                 path,
                 "T1036",
             )
@@ -231,13 +236,14 @@ def evaluate_file(
         )
     wx_sections = pe.get("wx_sections") or []
     if wx_sections:
+        large = size >= LARGE_FILE_BYTES
         hits.append(
             _hit(
                 "HEUR-WX",
                 "Секция одновременно записываемая и исполняемая",
-                "high",
-                30,
-                "W+X-секция типична для самомодифицирующегося кода и распаковщиков.",
+                "medium" if large else "high",
+                18 if large else 30,
+                "W+X-секция типична для самомодифицирующегося кода, но встречается и в больших легитимных приложениях.",
                 ", ".join(wx_sections[:6]),
                 "T1027",
             )
@@ -281,13 +287,14 @@ def evaluate_file(
             )
         )
     if int(pe.get("import_count") or 0) == 0 and not pe.get("is_dotnet"):
+        large = size >= LARGE_FILE_BYTES
         hits.append(
             _hit(
                 "HEUR-NO-IMPORTS",
                 "PE без таблицы импорта",
-                "medium",
-                22,
-                "Отсутствие импортов типично для упакованных и шелл-кодов.",
+                "low" if large else "medium",
+                12 if large else 22,
+                "Отсутствие импортов типично для упакованных и шелл-кодов, но бывает и у больших приложений.",
                 "imports=0",
                 "T1027",
             )
@@ -417,9 +424,9 @@ def evaluate_file(
             _hit(
                 "HEUR-DROPPER",
                 "Загрузчик: сеть + запуск процесса",
-                "medium",
-                14,
-                "Комбинация сетевых и процессных API типична для дропперов.",
+                "low",
+                8,
+                "Комбинация сетевых и процессных API встречается и в обычных загрузчиках/установщиках.",
                 ", ".join(sorted((EXEC_APIS | NETWORK_APIS) & functions)[:8]),
                 "T1105",
             )

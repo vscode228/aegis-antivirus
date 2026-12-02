@@ -87,8 +87,8 @@ class Settings:
     max_file_size_mb: int = 128
     deep_analysis_mb: int = 32
     scan_archives: bool = True
-    max_archive_entries: int = 500
-    max_archive_mb: int = 64
+    max_archive_entries: int = 5000
+    max_archive_mb: int = 512
     excluded_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDED_DIRS))
     excluded_extensions: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXCLUDED_EXTENSIONS)

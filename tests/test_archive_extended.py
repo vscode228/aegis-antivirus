@@ -62,17 +62,24 @@ class ExtendedArchiveTests(unittest.TestCase):
         report = inspect_archive(gzip.compress(inner), label="bundle.tar.gz")
         self.assertEqual(report.kind, "tar")
         self.assertEqual(report.entries, 1)
-        self.assertIn("ARCH-EXECUTABLE", {f.rule_id for f in report.findings})
+        self.assertIn("ARCH-SCRIPT", {f.rule_id for f in report.findings})
         self.assertEqual(len(report.nested), 1)
 
-    def test_gzip_limit_marks_bomb(self) -> None:
+    def test_gzip_limit_marks_truncated(self) -> None:
         data = gzip.compress(b"\x00" * (2 * 1024 * 1024))
         report = inspect_archive(
-            data, label="bomb.bin.gz", max_uncompressed_mb=1
+            data, label="huge.bin.gz", max_uncompressed_mb=1
         )
         rules = {finding.rule_id for finding in report.findings}
-        self.assertIn("ARCH-BOMB", rules)
         self.assertIn("ARCH-TRUNCATED", rules)
+        self.assertNotIn("ARCH-BOMB", rules)
+
+    def test_gzip_extreme_ratio_marks_bomb(self) -> None:
+        data = gzip.compress(b"\x00" * (10 * 1024 * 1024))
+        report = inspect_archive(
+            data, label="bomb.bin.gz", max_uncompressed_mb=20
+        )
+        self.assertIn("ARCH-BOMB", {f.rule_id for f in report.findings})
 
     def test_unsupported_rar(self) -> None:
         report = inspect_archive(b"Rar!\x1a\x07\x00" + b"\x00" * 32, label="x.rar")

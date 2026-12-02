@@ -78,10 +78,48 @@ class InspectTests(unittest.TestCase):
 
     def test_zip_bomb(self) -> None:
         report = inspect_archive(
-            make_zip({"huge.bin": b"\x00" * (2 * 1024 * 1024)}),
+            make_zip({"huge.bin": b"\x00" * (10 * 1024 * 1024)}),
             max_uncompressed_mb=1,
         )
         self.assertIn("ARCH-BOMB", finding_ids(report))
+
+    def test_source_archive_is_not_executable_drop(self) -> None:
+        report = inspect_archive(
+            make_zip(
+                {
+                    "src/main.py": b"print('hello')",
+                    "src/app.js": b"console.log('hello')",
+                    "README.md": b"# project",
+                }
+            )
+        )
+        self.assertNotIn("ARCH-EXECUTABLE", finding_ids(report))
+        self.assertIn("ARCH-SCRIPT", finding_ids(report))
+        executable = [f for f in report.findings if f.rule_id == "ARCH-EXECUTABLE"]
+        self.assertEqual(executable, [])
+
+    def test_executables_are_reported_once(self) -> None:
+        report = inspect_archive(
+            make_zip(
+                {
+                    "a.exe": b"MZ" + b"\x00" * 16,
+                    "b.exe": b"MZ" + b"\x00" * 16,
+                    "c.dll": b"MZ" + b"\x00" * 16,
+                }
+            ),
+            extract_nested=False,
+        )
+        executable = [f for f in report.findings if f.rule_id == "ARCH-EXECUTABLE"]
+        self.assertEqual(len(executable), 1)
+        self.assertIn("3", executable[0].description)
+
+    def test_normal_large_archive_is_not_a_bomb(self) -> None:
+        payload = bytes(range(256)) * (48 * 1024)
+        report = inspect_archive(
+            make_zip({"game/data.bin": payload}), max_uncompressed_mb=512
+        )
+        self.assertNotIn("ARCH-BOMB", finding_ids(report))
+        self.assertNotIn("ARCH-LARGE", finding_ids(report))
 
     def test_unsupported_format(self) -> None:
         report = inspect_archive(b"Rar!\x1a\x07\x00rest")
