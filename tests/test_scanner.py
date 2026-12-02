@@ -10,7 +10,13 @@ from pathlib import Path
 from aegis.db import Storage
 from aegis.models import Finding
 from aegis.quarantine import Quarantine
-from aegis.scanner import ScanOptions, Scanner, combine_score
+from aegis.scanner import (
+    ScanOptions,
+    Scanner,
+    _apply_trust_context,
+    _trusted_pe_context,
+    combine_score,
+)
 from aegis.signatures import SignatureStore
 from tests.helpers import write_signature_file
 
@@ -237,6 +243,67 @@ class ScannerTests(unittest.TestCase):
             combine_score([Finding("a", "a", "critical", 100), Finding("b", "b", "critical", 100)]),
             100,
         )
+
+
+class TrustedContextTests(unittest.TestCase):
+    def test_system32_is_trusted_even_without_embedded_signature(self) -> None:
+        pe = {"valid": True, "signed": False}
+        self.assertTrue(
+            _trusted_pe_context(r"C:\Windows\System32\catsrv.dll", pe)
+        )
+        self.assertTrue(
+            _trusted_pe_context(r"C:\Windows\SysWOW64\catsrv.dll", pe)
+        )
+        self.assertTrue(
+            _trusted_pe_context(r"C:\Windows\WinSxS\amd64_x\catsrv.dll", pe)
+        )
+
+    def test_program_files_requires_embedded_signature(self) -> None:
+        self.assertFalse(
+            _trusted_pe_context(
+                r"C:\Program Files\App\app.exe", {"valid": True, "signed": False}
+            )
+        )
+        self.assertTrue(
+            _trusted_pe_context(
+                r"C:\Program Files\App\app.exe", {"valid": True, "signed": True}
+            )
+        )
+
+    def test_invalid_or_external_pe_is_not_trusted(self) -> None:
+        self.assertFalse(
+            _trusted_pe_context(r"C:\Windows\System32\x.dll", {"valid": False})
+        )
+        self.assertFalse(
+            _trusted_pe_context(
+                r"C:\Users\Public\evil.exe", {"valid": True, "signed": True}
+            )
+        )
+
+    def test_trust_context_keeps_hashes_but_demotes_rules(self) -> None:
+        findings = [
+            Finding("AEG-CRED-002", "LSASS dump", "high", 60),
+            Finding("SIG-SHA256", "Known malware", "critical", 100),
+            Finding("HEUR-UNSIGNED", "unsigned", "info", 0),
+        ]
+        adjusted = _apply_trust_context(
+            findings,
+            r"C:\Windows\System32\catsrv.dll",
+            {"valid": True, "signed": False},
+        )
+        self.assertEqual(adjusted[0].severity, "info")
+        self.assertEqual(adjusted[0].score, 0)
+        self.assertEqual(adjusted[1].severity, "critical")
+        self.assertEqual(adjusted[1].score, 100)
+        self.assertEqual(adjusted[2].severity, "info")
+
+    def test_trust_context_does_not_touch_user_files(self) -> None:
+        finding = Finding("AEG-CRED-002", "LSASS dump", "high", 60)
+        adjusted = _apply_trust_context(
+            [finding], r"C:\Users\Public\evil.exe", {"valid": True, "signed": False}
+        )
+        self.assertEqual(adjusted[0].severity, "high")
+        self.assertEqual(adjusted[0].score, 60)
 
 
 if __name__ == "__main__":

@@ -6,12 +6,13 @@ import ctypes
 import os
 import stat
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import Settings
 from .engine.archive import inspect_archive
+from .engine.content import inspect_content
 from .engine.hashes import hash_bytes, hash_file
 from .engine.heuristics import EXECUTABLE_EXTENSIONS, evaluate_file
 from .engine.pe import parse_pe, pe_rule_text
@@ -30,6 +31,50 @@ SKIP_NAMES = {
 }
 SKIP_EXTENSIONS = {".tmp", ".etl", ".cache", ".lock"}
 MAX_FINDINGS = 80
+
+# Windows keeps catalog signatures outside the PE for many system components,
+# so ``pe["signed"]`` is often false even for genuine System32 DLLs.  Files in
+# these directories are protected by ACLs and catalog-signed; broad string
+# rules must not turn their internal symbol names into verdicts.
+SYSTEM_TRUST_DIRS = (
+    "\\windows\\system32\\",
+    "\\windows\\syswow64\\",
+    "\\windows\\winsxs\\",
+)
+PROGRAM_TRUST_DIRS = (
+    "\\program files\\",
+    "\\program files (x86)\\",
+)
+
+
+def _trusted_pe_context(path: str, pe: dict[str, Any] | None) -> bool:
+    """True when a PE belongs to a trusted Windows installation directory."""
+    if not pe or not pe.get("valid"):
+        return False
+    normalized = path.lower().replace("/", "\\")
+    if any(part in normalized for part in SYSTEM_TRUST_DIRS):
+        return True
+    return bool(pe.get("signed")) and any(
+        part in normalized for part in PROGRAM_TRUST_DIRS
+    )
+
+
+def _apply_trust_context(
+    findings: list[Finding], path: str, pe: dict[str, Any] | None
+) -> list[Finding]:
+    """Keep hash detections, but demote heuristic/string noise in system files."""
+    if not _trusted_pe_context(path, pe):
+        return findings
+    adjusted: list[Finding] = []
+    for finding in findings:
+        if finding.rule_id.startswith("SIG-") or finding.rule_id == "ALLOWLIST":
+            adjusted.append(finding)
+        elif finding.severity != "info" or finding.score:
+            adjusted.append(replace(finding, severity="info", score=0))
+        else:
+            adjusted.append(finding)
+    return adjusted
+
 
 ProgressCallback = Callable[[int, str, FileScan], None]
 
@@ -458,6 +503,14 @@ class Scanner:
                 )
             )
 
+        if data and depth < 2:
+            try:
+                findings.extend(inspect_content(data, path))
+            except Exception:
+                # Content inspection is best-effort; never fail a scan because
+                # a document parser dislikes a malformed file.
+                pass
+
         archive_info: dict[str, Any] | None = None
         if options.scan_archives and data and depth < 2:
             report = inspect_archive(
@@ -486,6 +539,12 @@ class Scanner:
                                 technique=finding.technique,
                             )
                         )
+
+        # Signed/system context: keep hash matches, demote broad string and
+        # heuristic noise from catalog-signed Windows components.
+        findings = _apply_trust_context(
+            findings, path, pe if pe_valid else None
+        )
 
         # Deduplicate and keep the strongest findings.
         unique: dict[tuple[str, str, str], Finding] = {}

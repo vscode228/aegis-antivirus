@@ -1,14 +1,22 @@
-"""Archive inspection: ZIP contents, path traversal, bombs and nested files.
+"""Archive inspection: ZIP, TAR, gzip, bzip2 and xz contents.
 
-Only ZIP can be read with the standard library. RAR/7z/CAB/ISO are detected
-and reported as "not inspected" instead of silently passing as clean.
+The analyser never extracts to disk. It walks entries in memory, reports path
+traversal, decompression bombs, encrypted members and risky executables, and
+hands small nested payloads back to the scanner for a second pass.
+
+Formats without a stdlib reader (RAR, 7z, CAB, ISO) are reported as
+"not inspected" instead of silently passing as clean.
 """
 
 from __future__ import annotations
 
+import bz2
 import io
+import lzma
 import re
+import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,7 +25,8 @@ from ..models import Finding
 
 ARCHIVE_EXTENSIONS = {
     ".zip", ".jar", ".docx", ".xlsx", ".pptx", ".odt", ".epub", ".apk",
-    ".rar", ".7z", ".cab", ".iso", ".gz", ".tar", ".bz2", ".xz",
+    ".rar", ".7z", ".cab", ".iso", ".gz", ".tgz", ".tar", ".bz2", ".tbz2",
+    ".xz", ".txz",
 }
 RISKY_EXTENSIONS = {
     ".exe", ".dll", ".sys", ".scr", ".com", ".pif", ".cpl", ".ocx", ".drv",
@@ -26,6 +35,7 @@ RISKY_EXTENSIONS = {
 }
 NESTED_LIMIT_BYTES = 8 * 1024 * 1024
 NESTED_MAX_FILES = 20
+SUPPORTED_KINDS = {"zip", "tar", "gzip", "bzip2", "xz"}
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
 
@@ -109,35 +119,48 @@ def _safe_name(name: str) -> bool:
     return ".." not in parts
 
 
-def inspect_archive(
-    data: bytes,
-    *,
-    label: str = "",
-    max_entries: int = 500,
-    max_uncompressed_mb: int = 64,
-    extract_nested: bool = True,
-) -> ArchiveReport:
-    """Inspect archive bytes. Returns an empty report for non-archives."""
-    report = ArchiveReport()
-    kind = detect_archive(data)
-    if not kind:
-        return report
-    report.kind = kind
+def _risky(name: str) -> bool:
+    return Path(name).suffix.lower() in RISKY_EXTENSIONS
 
-    if kind != "zip":
+
+def _add_entry_findings(
+    report: ArchiveReport, name: str, size: int, *, ratio: float = 0.0
+) -> None:
+    if not _safe_name(name):
         report.findings.append(
             _finding(
-                "ARCH-UNSUPPORTED",
-                "Архив не проверен",
-                "low",
-                5,
-                "Формат архива не поддерживается встроенным анализатором.",
-                f"{label or 'archive'}: {kind}",
-                "T1560.001",
+                "ARCH-TRAVERSAL",
+                "Небезопасный путь внутри архива",
+                "high",
+                35,
+                "Имя файла может выйти за пределы папки распаковки.",
+                name,
+                "T1036",
             )
         )
-        return report
+    if _risky(name):
+        report.findings.append(
+            _finding(
+                "ARCH-EXECUTABLE",
+                "Исполняемый файл внутри архива",
+                "low",
+                8,
+                "Содержимое архива стоит проверить отдельно.",
+                name,
+                "T1204.002",
+            )
+        )
 
+
+def _inspect_zip(
+    data: bytes,
+    report: ArchiveReport,
+    *,
+    label: str,
+    max_entries: int,
+    max_uncompressed_mb: int,
+    extract_nested: bool,
+) -> None:
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infos = archive.infolist()
@@ -154,7 +177,6 @@ def inspect_archive(
                         "T1499",
                     )
                 )
-
             total = 0
             max_ratio = 0.0
             nested_count = 0
@@ -162,52 +184,29 @@ def inspect_archive(
                 if info.is_dir():
                     continue
                 total += info.file_size
-                if not _safe_name(info.filename):
-                    report.findings.append(
-                        _finding(
-                            "ARCH-TRAVERSAL",
-                            "Небезопасный путь внутри архива",
-                            "high",
-                            35,
-                            "Имя файла может выйти за пределы папки распаковки.",
-                            info.filename,
-                            "T1036",
-                        )
-                    )
-                if info.flag_bits & 0x1:
-                    report.encrypted = True
+                ratio = 0.0
                 if info.compress_size > 0:
                     ratio = info.file_size / info.compress_size
                     max_ratio = max(max_ratio, ratio)
-                suffix = Path(info.filename).suffix.lower()
-                if suffix in RISKY_EXTENSIONS:
-                    report.findings.append(
-                        _finding(
-                            "ARCH-EXECUTABLE",
-                            "Исполняемый файл внутри архива",
-                            "low",
-                            8,
-                            "Содержимое архива стоит проверить отдельно.",
-                            info.filename,
-                            "T1204.002",
-                        )
-                    )
-                    if (
-                        extract_nested
-                        and nested_count < NESTED_MAX_FILES
-                        and info.file_size <= NESTED_LIMIT_BYTES
-                        and not (info.flag_bits & 0x1)
-                    ):
-                        try:
-                            payload = archive.read(info)
-                        except (RuntimeError, OSError, zipfile.BadZipFile):
-                            payload = b""
-                        if payload:
-                            report.nested.append((info.filename, payload))
-                            nested_count += 1
+                _add_entry_findings(report, info.filename, info.file_size, ratio=ratio)
+                if info.flag_bits & 0x1:
+                    report.encrypted = True
+                if (
+                    extract_nested
+                    and _risky(info.filename)
+                    and nested_count < NESTED_MAX_FILES
+                    and info.file_size <= NESTED_LIMIT_BYTES
+                    and not (info.flag_bits & 0x1)
+                ):
+                    try:
+                        payload = archive.read(info)
+                    except (RuntimeError, OSError, zipfile.BadZipFile):
+                        payload = b""
+                    if payload:
+                        report.nested.append((info.filename, payload))
+                        nested_count += 1
             report.total_uncompressed = total
             report.max_ratio = max_ratio
-
             if report.encrypted:
                 report.findings.append(
                     _finding(
@@ -220,10 +219,9 @@ def inspect_archive(
                         "T1560.001",
                     )
                 )
-            bomb = total > max_uncompressed_mb * 1024 * 1024 or (
+            if total > max_uncompressed_mb * 1024 * 1024 or (
                 max_ratio > 100 and total > 10 * 1024 * 1024
-            )
-            if bomb:
+            ):
                 report.findings.append(
                     _finding(
                         "ARCH-BOMB",
@@ -246,6 +244,240 @@ def inspect_archive(
                 "ZIP не удалось прочитать.",
                 str(exc)[:160],
                 "",
+            )
+        )
+
+
+def _inspect_tar(
+    data: bytes,
+    report: ArchiveReport,
+    *,
+    label: str,
+    max_entries: int,
+    max_uncompressed_mb: int,
+    extract_nested: bool,
+) -> None:
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            members = archive.getmembers()
+            report.entries = len(members)
+            if len(members) > max_entries:
+                report.findings.append(
+                    _finding(
+                        "ARCH-TOO-MANY",
+                        "Слишком много файлов в архиве",
+                        "medium",
+                        15,
+                        "TAR содержит больше файлов, чем разрешено анализировать.",
+                        f"{len(members)} > {max_entries}",
+                        "T1499",
+                    )
+                )
+            total = 0
+            nested_count = 0
+            for member in members[:max_entries]:
+                if not member.isfile():
+                    continue
+                total += int(member.size or 0)
+                _add_entry_findings(report, member.name, int(member.size or 0))
+                if (
+                    extract_nested
+                    and _risky(member.name)
+                    and nested_count < NESTED_MAX_FILES
+                    and 0 < member.size <= NESTED_LIMIT_BYTES
+                ):
+                    try:
+                        handle = archive.extractfile(member)
+                        payload = handle.read(NESTED_LIMIT_BYTES) if handle else b""
+                    except (KeyError, OSError, tarfile.TarError):
+                        payload = b""
+                    if payload:
+                        report.nested.append((member.name, payload))
+                        nested_count += 1
+            report.total_uncompressed = total
+            if total > max_uncompressed_mb * 1024 * 1024:
+                report.findings.append(
+                    _finding(
+                        "ARCH-BOMB",
+                        "Слишком большой TAR",
+                        "high",
+                        28,
+                        "Распакованный объём превышает безопасный лимит.",
+                        f"{total} байт",
+                        "T1499",
+                    )
+                )
+    except (tarfile.TarError, OSError, ValueError, EOFError) as exc:
+        report.error = str(exc)
+        report.findings.append(
+            _finding(
+                "ARCH-BROKEN",
+                "Повреждённый TAR",
+                "low",
+                5,
+                "TAR не удалось прочитать.",
+                str(exc)[:160],
+                "",
+            )
+        )
+
+
+def _decompress_limited(
+    data: bytes, kind: str, limit: int
+) -> tuple[bytes, bool, str]:
+    """Decompress at most ``limit`` bytes; returns (payload, truncated, error)."""
+    try:
+        if kind == "gzip":
+            worker = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            payload = worker.decompress(data, limit + 1)
+        elif kind == "bzip2":
+            worker = bz2.BZ2Decompressor()
+            payload = worker.decompress(data, max_length=limit + 1)
+        elif kind == "xz":
+            worker = lzma.LZMADecompressor()
+            payload = worker.decompress(data, max_length=limit + 1)
+        else:
+            return b"", False, f"unsupported kind: {kind}"
+    except (zlib.error, OSError, EOFError, lzma.LZMAError, ValueError) as exc:
+        return b"", False, str(exc)
+    truncated = len(payload) > limit
+    return payload[:limit], truncated, ""
+
+
+def _looks_like_tar(data: bytes) -> bool:
+    if len(data) > 262 and data[257:262] == b"ustar":
+        return True
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:"):
+            return True
+    except (tarfile.TarError, OSError, ValueError, EOFError):
+        return False
+
+
+def _inspect_stream(
+    payload: bytes,
+    report: ArchiveReport,
+    *,
+    label: str,
+    kind: str,
+    truncated: bool,
+    max_uncompressed_mb: int,
+) -> None:
+    report.entries = 1
+    report.total_uncompressed = len(payload)
+    if payload:
+        report.max_ratio = len(payload) / max(1, len(label))
+    if truncated or len(payload) > max_uncompressed_mb * 1024 * 1024:
+        report.findings.append(
+            _finding(
+                "ARCH-BOMB",
+                "Поток распаковывается слишком сильно",
+                "high",
+                28,
+                "Сжатый поток превышает безопасный лимит распаковки.",
+                f"{len(payload)} байт ({kind})",
+                "T1499",
+            )
+        )
+    anchor = label.replace("\\", "/").rsplit("/", 1)[-1]
+    if anchor.lower().endswith((".gz", ".bz2", ".xz")):
+        anchor = anchor.rsplit(".", 1)[0]
+    if payload and _looks_like_tar(payload):
+        _inspect_tar(
+            payload,
+            report,
+            label=label,
+            max_entries=500,
+            max_uncompressed_mb=max_uncompressed_mb,
+            extract_nested=True,
+        )
+        report.kind = "tar"
+        return
+    if payload and _risky(anchor):
+        _add_entry_findings(report, anchor, len(payload))
+        report.nested.append((anchor, payload[:NESTED_LIMIT_BYTES]))
+
+
+def inspect_archive(
+    data: bytes,
+    *,
+    label: str = "",
+    max_entries: int = 500,
+    max_uncompressed_mb: int = 64,
+    extract_nested: bool = True,
+) -> ArchiveReport:
+    """Inspect archive bytes. Returns an empty report for non-archives."""
+    report = ArchiveReport()
+    kind = detect_archive(data)
+    if not kind:
+        return report
+    report.kind = kind
+
+    if kind == "zip":
+        _inspect_zip(
+            data,
+            report,
+            label=label,
+            max_entries=max_entries,
+            max_uncompressed_mb=max_uncompressed_mb,
+            extract_nested=extract_nested,
+        )
+    elif kind == "tar":
+        _inspect_tar(
+            data,
+            report,
+            label=label,
+            max_entries=max_entries,
+            max_uncompressed_mb=max_uncompressed_mb,
+            extract_nested=extract_nested,
+        )
+    elif kind in {"gzip", "bzip2", "xz"}:
+        limit = max(1, int(max_uncompressed_mb)) * 1024 * 1024
+        payload, truncated, error = _decompress_limited(data, kind, limit)
+        if error:
+            report.error = error
+            report.findings.append(
+                _finding(
+                    "ARCH-BROKEN",
+                    "Повреждённый сжатый поток",
+                    "low",
+                    5,
+                    "Поток не удалось распаковать.",
+                    error[:160],
+                    "",
+                )
+            )
+        else:
+            _inspect_stream(
+                payload,
+                report,
+                label=label,
+                kind=kind,
+                truncated=truncated,
+                max_uncompressed_mb=max_uncompressed_mb,
+            )
+            if truncated:
+                report.findings.append(
+                    _finding(
+                        "ARCH-TRUNCATED",
+                        "Распаковка остановлена по лимиту",
+                        "medium",
+                        15,
+                        "Проверена только часть потока.",
+                        label or kind,
+                        "T1499",
+                    )
+                )
+    else:
+        report.findings.append(
+            _finding(
+                "ARCH-UNSUPPORTED",
+                "Архив не проверен",
+                "low",
+                5,
+                "Формат архива не поддерживается встроенным анализатором.",
+                f"{label or 'archive'}: {kind}",
+                "T1560.001",
             )
         )
     return report

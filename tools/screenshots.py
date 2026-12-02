@@ -24,6 +24,7 @@ from PIL import ImageGrab  # noqa: E402
 
 from aegis.gui.app import AegisApp  # noqa: E402
 from aegis.scanner import ScanOptions  # noqa: E402
+from aegis.selfcheck import init_manifest  # noqa: E402
 
 OUT = ROOT / "docs" / "screenshots"
 
@@ -61,9 +62,10 @@ BENIGN_FILES = {
     "data.json": '{\n  "app": "aegis",\n  "mode": "sample",\n  "clean": true\n}\n',
     "config.json": '{\n  "theme": "dark",\n  "language": "ru",\n  "checks": 4\n}\n',
     "changelog.txt": (
-        "1.1.0\n"
-        "- system posture audit\n"
-        "- fewer false positives\n"
+        "1.2.0\n"
+        "- real-time shield\n"
+        "- behaviour and canary files\n"
+        "- web and document checks\n"
     ),
     "summary.md": (
         "# Weekly summary\n\n"
@@ -103,6 +105,12 @@ def capture(app: AegisApp, name: str) -> None:
 def main() -> None:
     temp = Path(tempfile.mkdtemp(prefix="aegis-shots-"))
     folder = build_sample_folder(temp)
+
+    # Real integrity manifest for the self-check shown on the Protection page.
+    try:
+        init_manifest(paths=[str(ROOT / "aegis"), str(ROOT / "signatures")])
+    except Exception as exc:  # pragma: no cover - screenshots are best effort
+        print(f"selfcheck manifest skipped: {exc}")
 
     app = AegisApp(db_path=temp / "screenshots.db")
     app.attributes("-topmost", True)
@@ -148,10 +156,21 @@ def main() -> None:
     app.after(500, add_live_file)
     app.set_status("Готово", "muted")
 
+    # Real guard start and real self-check for the Protection page.
+    protection_page = app.pages["protection"]
+    app.app_config.settings.realtime_paths = [str(folder)]
+    protection_page.var_realtime.set(True)
+    protection_page.var_behavior.set(False)
+    protection_page.var_canary.set(False)
+    protection_page.start()
+    protection_page.run_selfcheck()
+
     pages = [
         ("dashboard", "dashboard"),
+        ("protection", "protection"),
         ("scan", "scan"),
         ("processes", "processes"),
+        ("audit", "audit"),
         ("monitor", "monitor"),
         ("quarantine", "quarantine"),
         ("history", "history"),
@@ -162,6 +181,7 @@ def main() -> None:
 
     def step() -> None:
         if state["index"] >= len(pages):
+            protection_page.stop(silent=True)
             monitor_page.stop(silent=True)
             app.destroy()
             return
@@ -176,6 +196,10 @@ def main() -> None:
                 history._on_select()
         if page_name == "processes":
             app.after(1800, lambda: finish(shot_name))
+        elif page_name == "protection":
+            app.after(4000, lambda: finish(shot_name))
+        elif page_name == "audit":
+            app.after(3500, lambda: finish(shot_name))
         elif page_name == "monitor":
             # Give the monitor time to poll and scan the new file.
             app.after(3200, lambda: finish(shot_name))

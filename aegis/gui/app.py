@@ -22,6 +22,7 @@ from .widgets import NavButton, draw_shield
 
 NAV = [
     ("dashboard", "◉", "Обзор"),
+    ("protection", "◆", "Защита"),
     ("scan", "◎", "Сканирование"),
     ("processes", "▤", "Процессы"),
     ("audit", "▥", "Аудит системы"),
@@ -44,6 +45,9 @@ DISPATCH = {
     "audit_error": ("audit", "on_error"),
     "monitor_result": ("monitor", "on_monitor_result"),
     "monitor_error": ("monitor", "on_monitor_error"),
+    "guard_alert": ("protection", "on_alert"),
+    "selfcheck_done": ("protection", "on_selfcheck"),
+    "web_done": ("protection", "on_web_done"),
 }
 
 TONE = {
@@ -320,9 +324,17 @@ class AegisApp(tk.Tk):
     def _tick(self) -> None:
         monitor = self.pages.get("monitor")
         running = bool(monitor and getattr(monitor, "running", False))
+        protection = self.pages.get("protection")
+        guard_running = bool(protection and getattr(protection, "running", False))
+        if guard_running:
+            text = "щит: вкл"
+        elif running:
+            text = "мониторинг: вкл"
+        else:
+            text = "мониторинг: выкл"
         self.monitor_label.configure(
-            text="мониторинг: вкл" if running else "мониторинг: выкл",
-            fg=COLORS["accent"] if running else COLORS["dim"],
+            text=text,
+            fg=COLORS["accent"] if (running or guard_running) else COLORS["dim"],
         )
         self.footer_signatures.configure(text=f"сигнатуры {self.signatures.version}")
         try:
@@ -332,10 +344,16 @@ class AegisApp(tk.Tk):
 
     # -- shortcuts and close ------------------------------------------
     def _bind_shortcuts(self) -> None:
-        for index, (name, _icon, _label) in enumerate(NAV, start=1):
+        for index, (name, _icon, _label) in enumerate(NAV[:9], start=1):
             self.bind_all(
                 f"<Control-Key-{index}>",
                 lambda _event, n=name: self.show_page(n),
+            )
+        if len(NAV) > 9:
+            # Ctrl+0 opens the tenth page; Ctrl+10 is not a valid Tk keysym.
+            last = NAV[9][0]
+            self.bind_all(
+                "<Control-Key-0>", lambda _event, n=last: self.show_page(n)
             )
         self.bind_all("<F5>", lambda _event: self._refresh_current())
         self.bind_all("<Control-q>", lambda _event: self.on_close())
@@ -349,14 +367,23 @@ class AegisApp(tk.Tk):
     def on_close(self) -> None:
         scan_page = self.pages.get("scan")
         monitor_page = self.pages.get("monitor")
+        protection_page = self.pages.get("protection")
         scan_running = bool(scan_page and getattr(scan_page, "running", False))
         monitor_running = bool(monitor_page and getattr(monitor_page, "running", False))
-        if (scan_running or monitor_running) and self.app_config.settings.confirm_quit:
+        guard_running = bool(
+            protection_page and getattr(protection_page, "running", False)
+        )
+        if (scan_running or monitor_running or guard_running) and self.app_config.settings.confirm_quit:
             if not messagebox.askyesno(
                 APP_NAME,
-                "Сканирование или мониторинг ещё работают. Закрыть Aegis?",
+                "Сканирование, мониторинг или щит ещё работают. Закрыть Aegis?",
             ):
                 return
+        try:
+            if protection_page is not None:
+                protection_page.stop(silent=True)
+        except Exception:
+            pass
         try:
             if monitor_page is not None:
                 monitor_page.stop(silent=True)

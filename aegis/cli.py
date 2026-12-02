@@ -16,6 +16,7 @@ from typing import Any, Iterable
 from . import APP_NAME, TAGLINE, __version__
 from .config import Config
 from .db import Storage
+from .guard import Guard
 from .monitor import DirectoryMonitor, FileEvent
 from .paths import BASE_DIR, DB_PATH, REPORTS_DIR, ensure_dirs
 from .processes import is_admin, list_processes, scan_processes
@@ -36,6 +37,7 @@ from .scanner import (
     default_full_targets,
     default_quick_targets,
 )
+from .selfcheck import init_manifest, self_check
 from .signatures import SignatureStore
 from .system_audit import (
     CATEGORY_LABELS,
@@ -45,6 +47,7 @@ from .system_audit import (
     default_audit_path,
     write_audit_report,
 )
+from .web import check_url
 
 VERDICT_ICON = {
     "malicious": "!!",
@@ -599,6 +602,203 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 1 if RISK_ORDER.get(report.highest_risk, 0) >= floor else 0
 
 
+def cmd_guard(args: argparse.Namespace) -> int:
+    config = Config()
+    settings = config.load()
+    storage = _make_storage(args)
+    try:
+        scanner, _signatures, _quarantine = _make_scanner(storage, settings=settings)
+        paths = [os.path.abspath(path) for path in (args.paths or []) if path]
+        if not paths:
+            paths = settings.realtime_paths or settings.monitor_paths or default_quick_targets()
+        if args.interval:
+            settings.guard_interval_s = max(1.0, float(args.interval))
+        guard = Guard(
+            storage,
+            scanner,
+            settings,
+            paths=paths,
+            auto_quarantine=args.quarantine or settings.guard_quarantine,
+            behavior=not args.no_behavior,
+            canary=not args.no_canary,
+            use_native=not args.no_native,
+        )
+        if not paths:
+            print("Нет папок для защиты.")
+            return 2
+
+        if args.once:
+            alerts = guard.run_once()
+            if args.json:
+                _json(
+                    {
+                        "alerts": [alert.to_dict() for alert in alerts],
+                        "stats": guard.stats(),
+                    }
+                )
+            else:
+                if alerts:
+                    rows = [
+                        [
+                            alert.severity,
+                            alert.kind,
+                            _short(alert.title, 45),
+                            _short(alert.detail or alert.path, 70),
+                        ]
+                        for alert in alerts[:30]
+                    ]
+                    print(_table(["Риск", "Тип", "Событие", "Детали"], rows))
+                else:
+                    print("Щит: событий не обнаружено.")
+                stats = guard.stats()
+                print(
+                    f"\nФайлов проверено: {stats['files_scanned']} · "
+                    f"процессы: {'вкл' if stats['behavior'] else 'выкл'} · "
+                    f"canary: {stats['canary_stats'].get('installed', 0)} · "
+                    f"слежение: {'вкл' if stats['running'] else 'выкл'}"
+                )
+                if stats["last_error"]:
+                    print(f"Ошибка: {stats['last_error']}")
+            risky = any(
+                alert.severity in ("critical", "high") for alert in alerts
+            )
+            return 1 if risky else 0
+
+        print(f"Aegis {__version__} · щит реального времени")
+        for path in paths:
+            print(f"  · {path}")
+        print(
+            f"компоненты: файлы=да, процессы={'да' if not args.no_behavior else 'нет'}, "
+            f"canary={'да' if not args.no_canary else 'нет'}, "
+            f"native={'да' if not args.no_native else 'нет'}"
+        )
+
+        def on_alert(alert: Any) -> None:
+            if args.json:
+                print(json.dumps(alert.to_dict(), ensure_ascii=False), flush=True)
+                return
+            print(
+                f"[{alert.severity}] {alert.kind}: {alert.title} — "
+                f"{alert.detail or alert.path}",
+                flush=True,
+            )
+
+        guard.on_alert = on_alert
+        guard.start()
+        try:
+            while True:
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            print("\nОстановка щита...")
+        finally:
+            guard.stop()
+        stats = guard.stats()
+        print(
+            f"Файлов проверено: {stats['files_scanned']} · "
+            f"событий: {len(stats['alerts'])}"
+        )
+        return 0
+    finally:
+        storage.close()
+
+
+def cmd_web(args: argparse.Namespace) -> int:
+    verdict = check_url(args.url, online=args.online, timeout=args.timeout)
+    if args.json:
+        _json(verdict.to_dict())
+    else:
+        print(f"URL: {verdict.normalized or verdict.url}")
+        print(f"Домен: {verdict.host or '—'}")
+        print(f"Вердикт: {verdict.verdict} (оценка {verdict.score})")
+        if verdict.error:
+            print(f"Ошибка проверки: {verdict.error}")
+        if verdict.hits:
+            print()
+            rows = [
+                [
+                    hit.severity,
+                    hit.score,
+                    hit.name,
+                    _short(hit.evidence, 64),
+                ]
+                for hit in verdict.hits
+            ]
+            print(_table(["Риск", "Балл", "Признак", "Детали"], rows))
+            for hit in verdict.hits:
+                if hit.description:
+                    print(f"  · {hit.name}: {hit.description}")
+        else:
+            print("Подозрительных признаков не найдено.")
+    if verdict.verdict == "error":
+        return 3
+    if verdict.verdict == "malicious":
+        return 1
+    if verdict.verdict == "suspicious":
+        return 2
+    return 0
+
+
+def cmd_selfcheck(args: argparse.Namespace) -> int:
+    if args.init:
+        path, manifest = init_manifest(
+            paths=args.paths or None, path=args.manifest
+        )
+        payload = {
+            "manifest": str(path),
+            "files": len(manifest.get("files") or {}),
+            "watch_paths": manifest.get("watch_paths") or [],
+        }
+        if args.json:
+            _json(payload)
+        else:
+            print(f"Эталон создан: {path}")
+            print(f"Файлов в манифесте: {payload['files']}")
+        return 0
+
+    storage = None
+    signatures = None
+    try:
+        if not args.no_storage:
+            storage = _make_storage(args)
+        if not args.no_signatures:
+            signatures = SignatureStore()
+        report = self_check(
+            storage=storage,
+            signatures=signatures,
+            manifest_path=args.manifest,
+            watch_paths=args.paths or None,
+            check_canary=not args.no_canary,
+        )
+        if args.report:
+            path = Path(args.report)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            if not args.json:
+                print(f"Отчёт: {path}")
+        if args.json:
+            _json(report.to_dict())
+        else:
+            rows = [
+                [
+                    "OK" if item.status == "ok" else ("WARN" if item.status == "warn" else "FAIL"),
+                    item.name,
+                    _short(item.detail, 90),
+                ]
+                for item in report.items
+            ]
+            if rows:
+                print(_table(["Статус", "Проверка", "Детали"], rows))
+            print()
+            print(report.summary_text())
+        return 0 if report.ok else 1
+    finally:
+        if storage is not None:
+            storage.close()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[str, str, str]] = []
 
@@ -754,6 +954,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     audit.add_argument("--json", action="store_true", help="машиночитаемый вывод")
 
+    guard = sub.add_parser(
+        "guard", help="включить щит: файлы, процессы и canary в реальном времени"
+    )
+    guard.add_argument("paths", nargs="*", help="папки под защитой")
+    guard.add_argument("--once", action="store_true", help="одна проверка и выход")
+    guard.add_argument("--interval", type=float, help="период опроса, секунды")
+    guard.add_argument("--quarantine", action="store_true", help="изолировать находки")
+    guard.add_argument("--no-behavior", action="store_true", help="без монитора процессов")
+    guard.add_argument("--no-canary", action="store_true", help="без canary-файлов")
+    guard.add_argument("--no-native", action="store_true", help="только polling")
+    guard.add_argument("--json", action="store_true", help="JSON-вывод")
+
+    web = sub.add_parser("web", help="проверить URL на фишинг")
+    web.add_argument("url")
+    web.add_argument("--online", action="store_true", help="загрузить страницу и заголовки")
+    web.add_argument("--timeout", type=float, default=8.0)
+    web.add_argument("--json", action="store_true")
+
+    selfcheck = sub.add_parser(
+        "selfcheck", help="проверить целостность установки и компонентов"
+    )
+    selfcheck.add_argument("--init", action="store_true", help="создать эталонный манифест")
+    selfcheck.add_argument("--manifest", help=argparse.SUPPRESS)
+    selfcheck.add_argument("--paths", nargs="*", help="каталоги для манифеста")
+    selfcheck.add_argument("--report", metavar="PATH", help="сохранить JSON-отчёт")
+    selfcheck.add_argument("--no-storage", action="store_true")
+    selfcheck.add_argument("--no-signatures", action="store_true")
+    selfcheck.add_argument("--no-canary", action="store_true")
+    selfcheck.add_argument("--json", action="store_true")
+
     quarantine = sub.add_parser("quarantine", help="управление карантином")
     qsub = quarantine.add_subparsers(dest="qaction", required=True)
     qsub.add_parser("list", help="показать элементы")
@@ -825,6 +1055,9 @@ def main(argv: list[str] | None = None) -> int:
         "watch": cmd_watch,
         "processes": cmd_processes,
         "audit": cmd_audit,
+        "guard": cmd_guard,
+        "web": cmd_web,
+        "selfcheck": cmd_selfcheck,
         "quarantine": cmd_quarantine,
         "allow": cmd_allow,
         "history": cmd_history,

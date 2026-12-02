@@ -1,5 +1,5 @@
 """Aegis — endpoint guard and static malware scanner."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 APP_NAME = "Aegis"
 TAGLINE = "Endpoint Guard"

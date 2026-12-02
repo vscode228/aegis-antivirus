@@ -100,6 +100,22 @@ class Settings:
     keep_reports: bool = True
     confirm_quit: bool = True
     first_run: bool = True
+    # -- v1.2 protection modules --------------------------------------
+    realtime_enabled: bool = False
+    realtime_paths: list[str] = field(default_factory=list)
+    realtime_native: bool = True
+    realtime_settle_s: float = 1.0
+    behavior_enabled: bool = False
+    behavior_interval_s: float = 3.0
+    canary_enabled: bool = False
+    canary_paths: list[str] = field(default_factory=list)
+    web_shield_enabled: bool = True
+    web_check_online: bool = False
+    selfcheck_enabled: bool = True
+    guard_interval_s: float = 5.0
+    guard_quarantine: bool = False
+    guard_behavior: bool = True
+    guard_canary: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -149,6 +165,50 @@ class Settings:
             keep_reports=_as_bool(data.get("keep_reports"), base.keep_reports),
             confirm_quit=_as_bool(data.get("confirm_quit"), base.confirm_quit),
             first_run=_as_bool(data.get("first_run"), base.first_run),
+            realtime_enabled=_as_bool(
+                data.get("realtime_enabled"), base.realtime_enabled
+            ),
+            realtime_paths=_as_list(
+                data.get("realtime_paths"), base.realtime_paths
+            ),
+            realtime_native=_as_bool(
+                data.get("realtime_native"), base.realtime_native
+            ),
+            realtime_settle_s=_as_float(
+                data.get("realtime_settle_s"), base.realtime_settle_s, 0.2, 30.0
+            ),
+            behavior_enabled=_as_bool(
+                data.get("behavior_enabled"), base.behavior_enabled
+            ),
+            behavior_interval_s=_as_float(
+                data.get("behavior_interval_s"),
+                base.behavior_interval_s,
+                1.0,
+                120.0,
+            ),
+            canary_enabled=_as_bool(
+                data.get("canary_enabled"), base.canary_enabled
+            ),
+            canary_paths=_as_list(data.get("canary_paths"), base.canary_paths),
+            web_shield_enabled=_as_bool(
+                data.get("web_shield_enabled"), base.web_shield_enabled
+            ),
+            web_check_online=_as_bool(
+                data.get("web_check_online"), base.web_check_online
+            ),
+            selfcheck_enabled=_as_bool(
+                data.get("selfcheck_enabled"), base.selfcheck_enabled
+            ),
+            guard_interval_s=_as_float(
+                data.get("guard_interval_s"), base.guard_interval_s, 1.0, 300.0
+            ),
+            guard_quarantine=_as_bool(
+                data.get("guard_quarantine"), base.guard_quarantine
+            ),
+            guard_behavior=_as_bool(
+                data.get("guard_behavior"), base.guard_behavior
+            ),
+            guard_canary=_as_bool(data.get("guard_canary"), base.guard_canary),
         ).clamp()
 
     def clamp(self) -> "Settings":
@@ -194,6 +254,8 @@ class Config:
                 str(home / "Downloads"),
                 str(home / "Desktop"),
             ]
+        if not self.settings.realtime_paths:
+            self.settings.realtime_paths = list(self.settings.monitor_paths)
 
     def save(self) -> None:
         with self._lock:

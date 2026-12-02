@@ -63,10 +63,11 @@
       "name": "Загрузка файла через PowerShell",
       "severity": "high",
       "score": 50,
-      "scope": "strings",
+      "scope": "any",
       "description": "DownloadString / DownloadFile / Invoke-WebRequest / BITS — загрузка второй стадии.",
       "technique": "T1105",
       "tags": ["powershell", "download"],
+      "all": ["regex:(?i)(?:powershell|\\.ps1)"],
       "any": [
         "string:downloadstring",
         "string:downloadfile",

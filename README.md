@@ -20,28 +20,42 @@
 | **PE-анализ** | Собственный парсер PE: секции, энтропия, импорты, подозрительные API, оверлей, TLS-колбэки |
 | **Эвристики** | Подозрительные имена, двойные расширения, маскировка, скрипты-обёртки, высокоэнтропийные секции |
 | **Строки и IOC** | Извлечение ASCII/UTF-16 строк, URL, IP, домены, пути, bitcoin-кошельки |
-| **Архивы** | Проверка ZIP: path traversal, zip-бомбы, вложенные исполняемые файлы |
+| **Архивы** | ZIP, TAR, gzip, bzip2 и xz: traversal, бомбы, вложенные исполняемые файлы |
+| **Контент** | PDF (JS/Launch/EmbeddedFile), Office (VBA, remote template, DDE, OLE), EML и HTML/HTA |
+| **Защита в реальном времени** | `ReadDirectoryChangesW` + polling fallback, стабилизация записи, скан новых файлов |
+| **Поведение** | Монитор процессов и командных строк, родительские цепочки, LOLBins, encoded PowerShell |
+| **Ransomware** | Canary-файлы в пользовательских папках, алерты при удалении и изменении |
+| **Веб-щит** | Офлайн-скоринг URL: punycode, IP, TLD, короткие ссылки, бренды, homoglyph, опасные загрузки |
+| **Самопроверка** | Манифест SHA-256 кода и сигнатур, проверка БД, конфига и canary |
 | **Карантин** | XOR-обфускация с ключом в БД, восстановление, проверка целостности, автоочистка |
 | **Мониторинг** | Опрос папок, сканирование новых/изменённых файлов, события в реальном времени |
 | **Процессы** | Список процессов Windows и скан их образов на диске |
 | **Аудит системы** | Автозапуск, службы, планировщик, hosts, прокси, Defender, брандмауэр, UAC |
 | **История** | SQLite: сканы, результаты, кэш, белый список, события, карантин |
 | **Отчёты** | HTML и JSON с экранированием, статистикой и IOC |
-| **CLI + GUI** | 12 команд CLI и 9 страниц GUI с единым движком |
+| **CLI + GUI** | 15 команд CLI и 10 страниц GUI с единым движком |
 
 ## Скриншоты
+
+| Обзор | Защита |
+| --- | --- |
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Protection](docs/screenshots/protection.png) |
 
 | Сканирование | Карантин |
 | --- | --- |
 | ![Scan](docs/screenshots/scan.png) | ![Quarantine](docs/screenshots/quarantine.png) |
 
-| Процессы | Мониторинг |
+| Процессы | Аудит системы |
 | --- | --- |
-| ![Processes](docs/screenshots/processes.png) | ![Monitor](docs/screenshots/monitor.png) |
+| ![Processes](docs/screenshots/processes.png) | ![Audit](docs/screenshots/audit.png) |
 
-| История | Настройки |
+| Мониторинг | История |
 | --- | --- |
-| ![History](docs/screenshots/history.png) | ![Settings](docs/screenshots/settings.png) |
+| ![Monitor](docs/screenshots/monitor.png) | ![History](docs/screenshots/history.png) |
+
+| Настройки | О программе |
+| --- | --- |
+| ![Settings](docs/screenshots/settings.png) | ![About](docs/screenshots/about.png) |
 
 ## Скачать
 
@@ -63,6 +77,9 @@ python run_gui.py
 # CLI
 python -m aegis version
 python -m aegis scan "C:\Users\Public\Downloads"
+python -m aegis guard "C:\Users\Public\Downloads"
+python -m aegis web "https://example.com/login"
+python -m aegis selfcheck
 python -m aegis audit
 python -m aegis doctor
 ```
@@ -79,9 +96,12 @@ aegis gui
 ```
 aegis scan <путь> [--json] [--quarantine] [--no-report]
 aegis watch [--interval 2]
+aegis guard [путь ...] [--once] [--interval S] [--quarantine] [--json]
+aegis web <url> [--online] [--json]
+aegis selfcheck [--init] [--paths ...] [--report PATH] [--json]
 aegis processes [--scan]
 aegis audit [--category ...] [--min-risk ...] [--fail-on ...] [--report PATH] [--json]
-aegis quarantine list|restore <id>|delete <id>|purge
+aegis quarantine list|restore <id>|delete <id>|purge|verify
 aegis allow add <sha256>|list|remove <id>
 aegis history [--json] [--limit N]
 aegis report <scan_id> [--json]
@@ -90,6 +110,30 @@ aegis doctor
 aegis version
 aegis gui
 ```
+
+### Щит реального времени
+
+`aegis guard` объединяет три компонента: слежение за файлами, монитор процессов
+и canary-файлы. В режиме `--once` выполняется одна проверка (удобно для
+планировщика и CI), без флага — фоновый цикл до `Ctrl+C`.
+
+```powershell
+aegis guard "$env:USERPROFILE\Downloads" "$env:USERPROFILE\Desktop" --quarantine
+aegis guard "$env:USERPROFILE\Downloads" --once --json
+aegis guard . --no-behavior --no-canary --interval 2
+```
+
+### Ссылки и самопроверка
+
+```powershell
+aegis web "http://micros0ft-login.top/verify/account?user=1"
+aegis web "https://example.com" --online --json
+aegis selfcheck --init --paths aegis signatures
+aegis selfcheck --paths aegis signatures --report selfcheck.json
+```
+
+Подробное сравнение с массовыми антивирусами и список отложенных функций —
+в [docs/ANTIVIRUS-FEATURES.md](docs/ANTIVIRUS-FEATURES.md).
 
 ### Аудит системы
 
@@ -111,15 +155,22 @@ aegis audit --fail-on high --json
 
 1. Файл читается с ограничением размера; считаются SHA-256, SHA-1 и MD5.
 2. Хэш сверяется с базой сигнатур и белым списком.
-3. Для PE-файлов запускается парсер и эвристики; для ZIP — инспекция содержимого.
+3. Для PE-файлов запускается парсер и эвристики; для архивов — инспекция
+   содержимого; для PDF, Office, EML и HTML — проверка опасных конструкций.
 4. Из содержимого извлекаются строки и IOC, применяются правила.
 5. Баллы объединяются: сильнейшая находка плюс ограниченный бонус за остальные,
    информационные сигналы не повышают вердикт. `>= 70` — **malicious**,
    `>= 40` — **suspicious**.
-6. Подписанные компоненты из `System32`, `SysWOW64`, WinSxS и `Program Files`
-   сохраняют широкие API-проверки только как справку и не дают ложных вердиктов.
+6. Компоненты из `System32`, `SysWOW64`, WinSxS и подписанные файлы из
+   `Program Files` получают доверенный контекст: широкие строковые и
+   API-проверки остаются справкой (`info/0`), а хэш-сигнатуры продолжают
+   работать. Это убирает ложные срабатывания на системных DLL.
 7. Результат кэшируется по (путь, размер, mtime, версия сигнатур).
 8. При включённом авто-карантине файл перемещается в зашифрованное хранилище.
+
+Щит `guard` работает поверх того же сканера: watcher передаёт появившиеся файлы,
+монитор поведения оценивает процессы, canary-менеджер проверяет приманки.
+Каждое обнаружение превращается в `GuardAlert` и попадает в журнал и GUI.
 
 Подробнее — в [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -138,22 +189,24 @@ build-exe.cmd
 python -m unittest discover -s tests -t . -v
 ```
 
-196 тестов: движок, PE-парсер, правила, архивы, БД, карантин, сканер, монитор,
-аудит системы, отчёты и CLI. Все фикстуры синтетические — реальный вредоносный
-код не используется.
+297 тестов: движок, PE-парсер, правила, архивы, контент, БД, карантин, сканер,
+монитор, реальное время, поведение, canary, веб-щит, самопроверка, аудит
+системы, отчёты и CLI. Все фикстуры синтетические — реальный вредоносный код
+не используется.
 
 ## Ограничения
 
 Aegis — **сильный статический сканер и EDR-lite**, а не замена Microsoft Defender:
 
-- нет драйвера и перехвата в реальном времени на уровне ядра;
-- нет облачных сигнатур и автоматических обновлений баз;
+- нет драйвера и перехвата на уровне ядра; real-time работает в user-mode;
+- нет облачных сигнатур, ML и автоматических обновлений баз;
 - нет песочницы и распаковки упакованных/зашифрованных образов;
-- нет поведенческого блокирования процессов.
+- поведенческий монитор обнаруживает и предупреждает, но не блокирует процесс;
+- нет отката зашифрованных файлов, сетевого экрана и защиты от эксплойтов.
 
-Он хорошо ловит известные хэши, типовые скрипты, подозрительные PE и IOC, но не
-защитит от целевой атаки с нулевым днём. Используйте его как второй эшелон и
-инструмент анализа.
+Он хорошо ловит известные хэши, типовые скрипты, подозрительные PE, фишинговые
+ссылки и опасные документы, но не защитит от целевой атаки с нулевым днём.
+Используйте его как второй эшелон и инструмент анализа.
 
 ## Лицензия
 
