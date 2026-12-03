@@ -94,7 +94,32 @@ CREATE TABLE IF NOT EXISTS allowlist (
     sha256       TEXT NOT NULL UNIQUE,
     path_pattern TEXT NOT NULL DEFAULT '',
     note         TEXT NOT NULL DEFAULT '',
+    source       TEXT NOT NULL DEFAULT 'user',
     created_at   REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_allowlist_source ON allowlist(source);
+
+CREATE TABLE IF NOT EXISTS iocs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    source     TEXT NOT NULL DEFAULT '',
+    note       TEXT NOT NULL DEFAULT '',
+    first_seen REAL NOT NULL DEFAULT 0,
+    last_seen  REAL NOT NULL DEFAULT 0,
+    UNIQUE(kind, value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_iocs_value ON iocs(value);
+CREATE INDEX IF NOT EXISTS idx_iocs_source ON iocs(source);
+
+CREATE TABLE IF NOT EXISTS feed_state (
+    name       TEXT PRIMARY KEY,
+    updated_at REAL NOT NULL DEFAULT 0,
+    count      INTEGER NOT NULL DEFAULT 0,
+    status     TEXT NOT NULL DEFAULT '',
+    message    TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS cache (
@@ -166,6 +191,13 @@ class Storage:
         if "extra" not in columns:
             self._exec(
                 "ALTER TABLE results ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'"
+            )
+        allow_columns = {
+            row["name"] for row in self._query("PRAGMA table_info(allowlist)")
+        }
+        if "source" not in allow_columns:
+            self._exec(
+                "ALTER TABLE allowlist ADD COLUMN source TEXT NOT NULL DEFAULT 'user'"
             )
 
     # -- lifecycle -----------------------------------------------------
@@ -359,7 +391,17 @@ class Storage:
                     "SELECT COUNT(*) AS n FROM quarantine WHERE status='active'"
                 )[0]["n"]
             ),
-            "allowlist": int(self._query("SELECT COUNT(*) AS n FROM allowlist")[0]["n"]),
+            "allowlist": int(
+                self._query(
+                    "SELECT COUNT(*) AS n FROM allowlist WHERE source='user'"
+                )[0]["n"]
+            ),
+            "known_good": int(
+                self._query(
+                    "SELECT COUNT(*) AS n FROM allowlist WHERE source='nsrl'"
+                )[0]["n"]
+            ),
+            "iocs": int(self._query("SELECT COUNT(*) AS n FROM iocs")[0]["n"]),
             "cache": int(self._query("SELECT COUNT(*) AS n FROM cache")[0]["n"]),
         }
 
@@ -414,14 +456,42 @@ class Storage:
 
     # -- allowlist -----------------------------------------------------
     def add_allow(
-        self, sha256: str, note: str = "", path_pattern: str = ""
+        self,
+        sha256: str,
+        note: str = "",
+        path_pattern: str = "",
+        source: str = "user",
     ) -> int:
         cur = self._exec(
-            "INSERT INTO allowlist(sha256, path_pattern, note, created_at) "
-            "VALUES(?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET note=excluded.note",
-            (sha256.lower(), path_pattern, note, time.time()),
+            "INSERT INTO allowlist(sha256, path_pattern, note, source, created_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET "
+            "note=excluded.note, source=excluded.source",
+            (sha256.lower(), path_pattern, note, source, time.time()),
         )
         return int(cur.lastrowid or 0)
+
+    def add_allow_many(
+        self, hashes: Iterable[str], *, source: str = "nsrl", note: str = ""
+    ) -> int:
+        """Bulk-insert known-good hashes without one commit per row."""
+        now = time.time()
+        rows = [
+            (value.lower(), "", note, source, now)
+            for value in hashes
+            if isinstance(value, str) and len(value) == 64
+        ]
+        if not rows:
+            return 0
+        with self._lock:
+            before = self._conn.total_changes
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO allowlist"
+                "(sha256, path_pattern, note, source, created_at) "
+                "VALUES(?,?,?,?,?)",
+                rows,
+            )
+            self._conn.commit()
+            return int(self._conn.total_changes - before)
 
     def is_allowed(self, sha256: str) -> bool:
         if not sha256:
@@ -431,14 +501,118 @@ class Storage:
         )
         return bool(rows)
 
-    def list_allow(self) -> list[dict[str, Any]]:
-        return [
-            dict(row)
-            for row in self._query("SELECT * FROM allowlist ORDER BY created_at DESC")
-        ]
+    def count_allow(self, source: str = "") -> int:
+        if source:
+            rows = self._query(
+                "SELECT COUNT(*) AS n FROM allowlist WHERE source=?", (source,)
+            )
+        else:
+            rows = self._query("SELECT COUNT(*) AS n FROM allowlist")
+        return int(rows[0]["n"]) if rows else 0
+
+    def list_allow(self, limit: int = 0, source: str = "") -> list[dict[str, Any]]:
+        sql = "SELECT * FROM allowlist"
+        params: list[Any] = []
+        if source:
+            sql += " WHERE source=?"
+            params.append(source)
+        sql += " ORDER BY created_at DESC"
+        if limit:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._query(sql, params)]
+
+    def clear_allow_source(self, source: str) -> int:
+        return self._exec(
+            "DELETE FROM allowlist WHERE source=?", (source,)
+        ).rowcount
 
     def remove_allow(self, item_id: int) -> bool:
         return self._exec("DELETE FROM allowlist WHERE id=?", (item_id,)).rowcount > 0
+
+    # -- IOC feeds -----------------------------------------------------
+    def replace_iocs(self, source: str, items: Iterable[tuple[str, str, str]]) -> int:
+        """Replace every IOC belonging to one feed.
+
+        ``items`` yields ``(kind, value, note)``.  Duplicate values inside the
+        same feed are collapsed by the UNIQUE constraint.
+        """
+        now = time.time()
+        rows = [
+            (kind, value.lower(), source, note, now, now)
+            for kind, value, note in items
+            if kind and value
+        ]
+        with self._lock:
+            self._conn.execute("DELETE FROM iocs WHERE source=?", (source,))
+            if rows:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO iocs"
+                    "(kind, value, source, note, first_seen, last_seen) "
+                    "VALUES(?,?,?,?,?,?)",
+                    rows,
+                )
+            self._conn.commit()
+        return len(rows)
+
+    def match_iocs(self, iocs: dict[str, list[str]]) -> list[dict[str, Any]]:
+        from urllib.parse import urlparse
+
+        kind_map = {"urls": "url", "domains": "domain", "ips": "ip"}
+        values_map: dict[str, list[str]] = {
+            "url": [v.lower() for v in (iocs.get("urls") or []) if v],
+            "domain": [v.lower() for v in (iocs.get("domains") or []) if v],
+            "ip": [v.lower() for v in (iocs.get("ips") or []) if v],
+        }
+        for url in list(values_map["url"]):
+            try:
+                host = (urlparse(url).hostname or "").lower().strip(".")
+            except ValueError:
+                continue
+            if not host:
+                continue
+            try:
+                import ipaddress
+
+                ipaddress.ip_address(host)
+                values_map["ip"].append(host)
+            except ValueError:
+                values_map["domain"].append(host)
+        found: list[dict[str, Any]] = []
+        for key, kind in kind_map.items():
+            values = list(dict.fromkeys(values_map[kind]))
+            for start in range(0, len(values), 400):
+                chunk = values[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                found.extend(
+                    dict(row)
+                    for row in self._query(
+                        f"SELECT kind, value, source, note FROM iocs "
+                        f"WHERE kind=? AND value IN ({placeholders})",
+                        [kind, *chunk],
+                    )
+                )
+        return found
+
+    def ioc_stats(self) -> dict[str, int]:
+        rows = self._query(
+            "SELECT kind, COUNT(*) AS n FROM iocs GROUP BY kind ORDER BY kind"
+        )
+        return {str(row["kind"]): int(row["n"]) for row in rows}
+
+    def set_feed_state(
+        self, name: str, *, count: int = 0, status: str = "", message: str = ""
+    ) -> None:
+        self._exec(
+            "INSERT INTO feed_state(name, updated_at, count, status, message) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+            "updated_at=excluded.updated_at, count=excluded.count, "
+            "status=excluded.status, message=excluded.message",
+            (name, time.time() if status == "ok" else 0.0, int(count), status, message[:500]),
+        )
+
+    def list_feed_states(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._query("SELECT * FROM feed_state ORDER BY name")]
 
     # -- quarantine ----------------------------------------------------
     def add_quarantine(

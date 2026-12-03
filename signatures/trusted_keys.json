@@ -1,0 +1,9 @@
+{
+  "keys": [
+    {
+      "id": "aegis-release-2026",
+      "algorithm": "ed25519",
+      "public_key": "df6e4836d2e64363630c64679c4845c089b3888656607b84601c0763a5c9a8ca"
+    }
+  ]
+}

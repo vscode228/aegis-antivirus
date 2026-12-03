@@ -16,9 +16,13 @@ from typing import Any, Iterable
 from . import APP_NAME, TAGLINE, __version__
 from .config import Config
 from .db import Storage
+from . import feeds
+from .feeds import FeedError
 from .guard import Guard
 from .monitor import DirectoryMonitor, FileEvent
-from .paths import BASE_DIR, DB_PATH, REPORTS_DIR, ensure_dirs
+from . import packs
+from .packs import PackError
+from .paths import BASE_DIR, DB_PATH, REPORTS_DIR, USER_SIGNATURES_DIR, ensure_dirs
 from .processes import is_admin, list_processes, scan_processes
 from .quarantine import Quarantine
 from .report import (
@@ -48,6 +52,7 @@ from .system_audit import (
     write_audit_report,
 )
 from .web import check_url
+from .yara_engine import YaraEngine
 
 VERDICT_ICON = {
     "malicious": "!!",
@@ -526,23 +531,150 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 
 def cmd_signatures(args: argparse.Namespace) -> int:
-    store = SignatureStore()
-    if args.reload:
-        store.reload()
-    stats = store.stats()
-    if args.json:
-        _json(stats)
-        return 0
-    print(f"Версия сигнатур: {stats['version']}")
-    print(f"Правил: {stats['rules']} · хешей: {stats['hashes']}")
-    print(f"Файлов: {len(stats['files'])}")
-    for path in stats["files"]:
-        print(f"  · {path}")
-    if stats["errors"]:
-        print("Ошибки:")
-        for error in stats["errors"]:
-            print(f"  ! {error}")
-    return 0 if not stats["errors"] else 1
+    storage = None
+    details: dict[str, Any] = {}
+    changed = False
+    try:
+        needs_storage = bool(
+            args.update_pack
+            or args.update_url
+            or args.import_nsrl
+            or args.import_iocs
+            or args.mb_key
+        )
+        if needs_storage:
+            storage = _make_storage(args)
+        if args.update_pack or args.update_url:
+            try:
+                if args.update_url:
+                    pack = json.loads(feeds.fetch_text(args.update_url))
+                else:
+                    pack = packs.load_pack_file(args.update_pack)
+                details["installed"] = packs.install_pack(pack, storage)
+                changed = True
+            except (PackError, FeedError, ValueError) as exc:
+                print(f"Ошибка установки пака: {exc}")
+                return 1
+        if args.import_nsrl:
+            try:
+                details["nsrl"] = feeds.import_nsrl(storage, args.import_nsrl)
+                changed = True
+            except (OSError, FeedError) as exc:
+                print(f"Ошибка импорта NSRL: {exc}")
+                return 1
+        if args.import_iocs:
+            try:
+                details["iocs"] = feeds.import_ioc_file(
+                    storage, args.import_iocs, source=args.source
+                )
+                changed = True
+            except (OSError, FeedError) as exc:
+                print(f"Ошибка импорта IOC: {exc}")
+                return 1
+        if args.mb_key:
+            try:
+                items = feeds.malwarebazaar_hashes(args.mb_key, limit=args.mb_limit)
+                target = USER_SIGNATURES_DIR / "malwarebazaar.json"
+                details["malwarebazaar"] = feeds.write_hash_rules(items, target)
+                changed = True
+            except (FeedError, OSError) as exc:
+                print(f"Ошибка MalwareBazaar: {exc}")
+                return 1
+        if args.yara_status:
+            details["yara"] = YaraEngine().status()
+        store = SignatureStore()
+        if args.reload or changed:
+            store.reload()
+        stats = store.stats()
+        stats["yara"] = details.get("yara") or YaraEngine().status()
+        if details:
+            stats["details"] = details
+        if args.json:
+            _json(stats)
+            return 0
+        print(f"Версия сигнатур: {stats['version']}")
+        print(f"Правил: {stats['rules']} · хешей: {stats['hashes']}")
+        print(f"Файлов: {len(stats['files'])}")
+        for path in stats["files"]:
+            print(f"  · {path}")
+        for key, value in details.items():
+            print(f"{key}: {value}")
+        yara = stats["yara"]
+        print(
+            "YARA: "
+            + ("доступен" if yara.get("available") else "не установлен")
+            + f" · правил: {yara.get('rules', 0)}"
+        )
+        if stats["errors"]:
+            print("Ошибки:")
+            for error in stats["errors"]:
+                print(f"  ! {error}")
+        return 0 if not stats["errors"] else 1
+    finally:
+        if storage is not None:
+            storage.close()
+
+
+def cmd_feeds(args: argparse.Namespace) -> int:
+    storage = _make_storage(args)
+    try:
+        if args.faction == "status":
+            payload = {
+                "iocs": storage.ioc_stats(),
+                "sources": storage.list_feed_states(),
+                "known_good": storage.count_allow("nsrl"),
+                "user_allowlist": storage.count_allow("user"),
+            }
+            if args.json:
+                _json(payload)
+                return 0
+            print(f"IOC всего: {sum(payload['iocs'].values())}")
+            for kind, count in payload["iocs"].items():
+                print(f"  {kind}: {count}")
+            print(f"NSRL known-good: {payload['known_good']}")
+            for source in payload["sources"]:
+                state = source.get("status") or "—"
+                print(
+                    f"  {source['name']}: {state}, {source['count']} записей"
+                    + (f" ({source['message']})" if source.get("message") else "")
+                )
+            return 0
+        if args.faction == "import":
+            try:
+                count = feeds.import_ioc_file(
+                    storage, args.path, source=args.source
+                )
+            except (OSError, FeedError) as exc:
+                print(f"Ошибка импорта: {exc}")
+                return 1
+            print(f"Импортировано IOC: {count}")
+            return 0
+        if args.faction == "update":
+            names = args.names or ["urlhaus", "threatfox", "feodo"]
+            headers = {}
+            key = os.environ.get("AEGIS_ABUSECH_KEY", "")
+            if key:
+                headers["Auth-Key"] = key
+            failed = 0
+            results: dict[str, Any] = {}
+            for name in names:
+                try:
+                    count = feeds.update_ioc_feed(
+                        storage, name, headers=headers or None
+                    )
+                    results[name] = count
+                    print(f"{name}: {count} IOC")
+                except FeedError as exc:
+                    failed += 1
+                    results[name] = f"error: {exc}"
+                    print(f"{name}: ошибка — {exc}")
+            if args.json:
+                _json(results)
+            return 1 if failed else 0
+        return 2
+    finally:
+        storage.close()
+
 
 
 RISK_LABELS = {
@@ -1019,7 +1151,27 @@ def build_parser() -> argparse.ArgumentParser:
     signatures = sub.add_parser("signatures", help="статистика и перезагрузка сигнатур")
     signatures.add_argument("--reload", action="store_true")
     signatures.add_argument("--stats", action="store_true")
+    signatures.add_argument("--update-pack", metavar="PATH", help="установить подписанный пак")
+    signatures.add_argument("--update-url", metavar="URL", help="скачать и установить пак")
+    signatures.add_argument("--import-nsrl", metavar="PATH", help="импорт NSRL known-good")
+    signatures.add_argument("--import-iocs", metavar="PATH", help="импорт IOC-файла")
+    signatures.add_argument("--source", default="", help="имя источника IOC")
+    signatures.add_argument("--mb-key", default="", help="Auth-Key MalwareBazaar")
+    signatures.add_argument("--mb-limit", type=int, default=1000)
+    signatures.add_argument("--yara-status", action="store_true")
     signatures.add_argument("--json", action="store_true")
+
+    feeds_parser = sub.add_parser("feeds", help="IOC-фиды и известные хорошие файлы")
+    fsub = feeds_parser.add_subparsers(dest="faction", required=True)
+    fupdate = fsub.add_parser("update", help="обновить IOC-фиды")
+    fupdate.add_argument("names", nargs="*", help="urlhaus, threatfox, feodo")
+    fupdate.add_argument("--json", action="store_true")
+    fstatus = fsub.add_parser("status", help="статус фидов")
+    fstatus.add_argument("--json", action="store_true")
+    fimport = fsub.add_parser("import", help="импорт IOC из CSV")
+    fimport.add_argument("path")
+    fimport.add_argument("--source", default="")
+    feeds_parser.add_argument("--db", help=argparse.SUPPRESS)
 
     sub.add_parser("doctor", help="диагностика установки")
     sub.add_parser("version", help="версия")
@@ -1063,6 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
         "history": cmd_history,
         "report": cmd_report,
         "signatures": cmd_signatures,
+        "feeds": cmd_feeds,
         "doctor": cmd_doctor,
         "gui": cmd_gui,
     }

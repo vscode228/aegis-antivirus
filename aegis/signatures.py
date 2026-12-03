@@ -48,7 +48,11 @@ class SignatureStore:
     def _candidate_files(self) -> list[Path]:
         files: list[Path] = []
         if self.builtin_dir.is_dir():
-            files.extend(sorted(self.builtin_dir.glob("*.json")))
+            files.extend(
+                path
+                for path in sorted(self.builtin_dir.glob("*.json"))
+                if path.name != "trusted_keys.json"
+            )
         files.extend(self.extra_files)
         if self.user_dir.is_dir():
             files.extend(sorted(self.user_dir.glob("*.json")))

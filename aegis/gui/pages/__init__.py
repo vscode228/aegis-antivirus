@@ -3,6 +3,7 @@
 from .about import AboutPage
 from .audit import AuditPage
 from .dashboard import DashboardPage
+from .databases import DatabasesPage
 from .history import HistoryPage
 from .monitor import MonitorPage
 from .processes import ProcessesPage
@@ -20,6 +21,7 @@ PAGE_CLASSES = [
     MonitorPage,
     QuarantinePage,
     HistoryPage,
+    DatabasesPage,
     SettingsPage,
     AboutPage,
 ]
@@ -28,6 +30,7 @@ __all__ = [
     "AboutPage",
     "AuditPage",
     "DashboardPage",
+    "DatabasesPage",
     "HistoryPage",
     "MonitorPage",
     "ProcessesPage",

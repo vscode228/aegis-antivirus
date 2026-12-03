@@ -20,6 +20,7 @@ from .engine.rules import RuleContext
 from .engine.strings import extract_iocs, extract_strings
 from .models import FileScan, Finding, ScanSummary
 from .paths import BASE_DIR, SIGNATURES_DIR
+from .yara_engine import YaraEngine
 
 MB = 1024 * 1024
 SKIP_NAMES = {
@@ -247,10 +248,12 @@ class Scanner:
         *,
         quarantine: Any = None,
         self_paths: Iterable[str] | None = None,
+        yara: YaraEngine | None = None,
     ):
         self.storage = storage
         self.signatures = signatures
         self.quarantine = quarantine
+        self.yara = yara if yara is not None else YaraEngine()
         self.self_paths = [
             os.path.abspath(path)
             for path in (self_paths if self_paths is not None else (BASE_DIR, SIGNATURES_DIR))
@@ -465,6 +468,56 @@ class Scanner:
         )
 
     # -- analysis ------------------------------------------------------
+    def _ioc_findings(self, iocs: dict[str, list[str]]) -> list[Finding]:
+        if self.storage is None or not iocs:
+            return []
+        matcher = getattr(self.storage, "match_iocs", None)
+        if not callable(matcher):
+            return []
+        try:
+            matches = matcher(iocs)
+        except Exception:
+            return []
+        findings: list[Finding] = []
+        seen: set[tuple[str, str]] = set()
+        for item in matches[:10]:
+            kind = str(item.get("kind", ""))
+            value = str(item.get("value", ""))
+            source = str(item.get("source", "feed"))
+            if (kind, value) in seen:
+                continue
+            seen.add((kind, value))
+            findings.append(
+                Finding(
+                    rule_id="IOC-MATCH",
+                    name=f"Индикатор из фида {source}",
+                    severity="high",
+                    score=45,
+                    description=str(item.get("note") or "Совпадение с IOC-фидом."),
+                    evidence=f"{kind}: {value}"[:200],
+                    technique="T1071",
+                )
+            )
+        return findings
+
+    def _yara_findings(self, data: bytes) -> list[Finding]:
+        if not data or self.yara is None:
+            return []
+        findings: list[Finding] = []
+        for hit in self.yara.match(data)[:10]:
+            findings.append(
+                Finding(
+                    rule_id=f"YARA-{hit.get('rule', 'rule')}"[:80],
+                    name=f"YARA: {hit.get('rule', 'rule')}",
+                    severity=str(hit.get("severity", "high")),
+                    score=int(hit.get("score", 60)),
+                    description=str(hit.get("description", "")),
+                    evidence=str(hit.get("evidence", ""))[:200],
+                    technique=str(hit.get("technique", "")),
+                )
+            )
+        return findings
+
     def _analyze(
         self,
         path: str,
@@ -557,6 +610,8 @@ class Scanner:
                     technique=match.technique,
                 )
             )
+        findings.extend(self._ioc_findings(iocs))
+        findings.extend(self._yara_findings(data))
         if _powershell_script_context(path, strings_text) and not any(
             finding.rule_id == "AEG-CMD-003" for finding in findings
         ):
