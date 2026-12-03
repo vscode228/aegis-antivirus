@@ -1,6 +1,6 @@
 # Возможности современных антивирусов и место Aegis
 
-Дата: декабрь 2026. Версия Aegis: **1.3.0**.
+Дата: декабрь 2026. Версия Aegis: **1.4.0**.
 
 Этот документ отвечает на два вопроса:
 
@@ -51,7 +51,7 @@ Protection) и меняются от релиза к релизу. Для Aegis 
 Всё, что требует ядра, облака, песочницы или инфраструктуры обновлений,
 остаётся за пределами проекта.
 
-## Что реализовано в 1.2.x–1.3.x
+## Что реализовано в 1.2.x–1.4.x
 
 | Модуль | Файл | Что делает | Ограничение |
 | --- | --- | --- | --- |
@@ -60,7 +60,8 @@ Protection) и меняются от релиза к релизу. Для Aegis 
 | Canary-файлы | `aegis/canary.py` | Приманки в Documents/Desktop/Downloads/Pictures, манифест, алерты при удалении и изменении | Не откатывает зашифрованные данные |
 | Веб-щит | `aegis/web.py` | Офлайн-скоринг URL: punycode, IP-хосты, TLD, короткие ссылки, бренды, homoglyph, опасные загрузки; опциональная онлайн-проверка | Нет блокировки браузера и базы репутации |
 | Контент | `aegis/engine/content.py` | PDF JS/Launch/OpenAction/EmbeddedFile, OOXML VBA/remote template/DDE/OLE/AltChunk, legacy OLE, EML, HTML/HTA | Эвристики, а не полный парсер форматов |
-| Архивы | `aegis/engine/archive.py` | ZIP/TAR/gzip/bzip2/xz, traversal, бомбы, вложенные исполняемые файлы | RAR/7z определяются, но не распаковываются |
+| Архивы | `aegis/engine/archive.py` | ZIP/TAR/gzip/bzip2/xz, traversal, бомбы, вложенные исполняемые файлы; 7z/RAR через опциональные `py7zr`/`rarfile` | RAR нужен внешний unrar/bsdtar; без пакетов — «не проверено» |
+| PE | `aegis/engine/pe.py`, `aegis/engine/authenticode.py` | Authenticode через `WinVerifyTrust`, imphash, импорты, секции, энтропия, упаковщики | Authenticode только на Windows; каталоговые подписи не разбираются |
 | Самопроверка | `aegis/selfcheck.py` | Манифест SHA-256 кода и сигнатур, проверка БД, конфига, canary, лишних и изменённых файлов | Не защищает от администратора с правом записи |
 | Единый щит | `aegis/guard.py` | Связывает watcher, поведение и canary, пишет события и отдаёт алерты в CLI/GUI | Один процесс, без службы и автозапуска |
 | Командные строки | `aegis/engine/commandline.py` | Encoded PowerShell, LOLBins, удаление теневых копий, отключение Defender, AMSI bypass | Строковые правила, без эмуляции |

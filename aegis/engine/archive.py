@@ -13,8 +13,10 @@ from __future__ import annotations
 import bz2
 import io
 import lzma
+import os
 import re
 import tarfile
+import tempfile
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -143,6 +145,18 @@ def _entry_kind(name: str) -> str:
     if suffix in ACTIVE_SCRIPT_EXTENSIONS:
         return "script"
     return ""
+
+
+def _unsupported_finding(label: str, kind: str) -> Finding:
+    return _finding(
+        "ARCH-UNSUPPORTED",
+        "Архив не проверен",
+        "low",
+        5,
+        "Формат архива не поддерживается встроенным анализатором.",
+        f"{label or 'archive'}: {kind}",
+        "T1560.001",
+    )
 
 
 def _add_entry_findings(report: ArchiveReport, name: str) -> None:
@@ -491,6 +505,241 @@ def _inspect_stream(
             report.nested.append((anchor, payload[:NESTED_LIMIT_BYTES]))
 
 
+def _temp_archive(data: bytes) -> str:
+    fd, path = tempfile.mkstemp(prefix="aegis-archive-", suffix=".tmp")
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    return path
+
+
+def _apply_external_summary(
+    report: ArchiveReport,
+    *,
+    binaries: list[str],
+    scripts: list[str],
+    total: int,
+    max_ratio: float,
+    label: str,
+    max_uncompressed_mb: int,
+) -> None:
+    report.total_uncompressed = total
+    report.max_ratio = max_ratio
+    _add_aggregate_findings(report, binaries, scripts)
+    if report.encrypted:
+        report.findings.append(
+            _finding(
+                "ARCH-ENCRYPTED",
+                "Зашифрованный архив",
+                "medium",
+                18,
+                "Содержимое нельзя проверить без пароля.",
+                label or "encrypted archive",
+                "T1560.001",
+            )
+        )
+    if max_ratio >= BOMB_RATIO and total >= BOMB_MIN_TOTAL:
+        report.findings.append(
+            _finding(
+                "ARCH-BOMB",
+                "Возможная архивная бомба",
+                "high",
+                30,
+                "Архив распаковывается в несоразмерно большой объём данных.",
+                f"{total} байт, ratio {max_ratio:.1f}",
+                "T1499",
+            )
+        )
+    elif total > max_uncompressed_mb * MB:
+        report.findings.append(
+            _finding(
+                "ARCH-LARGE",
+                "Большой распакованный объём",
+                "info",
+                0,
+                "Полная распаковка превышает лимит, проверена только часть.",
+                f"{total} байт",
+                "",
+            )
+        )
+
+
+def _inspect_7z_external(
+    data: bytes,
+    report: ArchiveReport,
+    *,
+    label: str,
+    max_entries: int,
+    max_uncompressed_mb: int,
+    extract_nested: bool,
+) -> bool:
+    """Inspect 7z through the optional ``py7zr`` package.
+
+    Returns ``False`` when the package is missing so the caller can fall back
+    to the "not inspected" finding.
+    """
+    try:
+        import py7zr  # type: ignore
+    except Exception:
+        return False
+    path = _temp_archive(data)
+    binaries: list[str] = []
+    scripts: list[str] = []
+    total = 0
+    max_ratio = 0.0
+    nested_count = 0
+    try:
+        with py7zr.SevenZipFile(path, mode="r") as archive:
+            names = [name for name in archive.getnames() if not name.endswith("/")]
+            report.entries = len(names)
+            if len(names) > max_entries:
+                report.findings.append(
+                    _finding(
+                        "ARCH-TOO-MANY",
+                        "Архив проверен не полностью",
+                        "low",
+                        5,
+                        "Файлов больше лимита анализа; оставшаяся часть не проверялась.",
+                        f"{len(names)} > {max_entries}",
+                        "T1499",
+                    )
+                )
+            try:
+                report.encrypted = bool(archive.needs_password())
+            except Exception:
+                report.encrypted = False
+            for name in names[:max_entries]:
+                _add_entry_findings(report, name)
+                kind = _entry_kind(name)
+                if kind == "binary":
+                    binaries.append(name)
+                elif kind == "script":
+                    scripts.append(name)
+            targets = [
+                name
+                for name in names[:max_entries]
+                if _risky(name)
+            ][:NESTED_MAX_FILES]
+            if extract_nested and targets and not report.encrypted:
+                try:
+                    extracted = archive.read(targets=targets)
+                except Exception:
+                    extracted = {}
+                for name, buffer in (extracted or {}).items():
+                    if nested_count >= NESTED_MAX_FILES:
+                        break
+                    try:
+                        payload = buffer.read(NESTED_LIMIT_BYTES)
+                    except Exception:
+                        continue
+                    if payload:
+                        report.nested.append((name, payload))
+                        nested_count += 1
+    except Exception as exc:  # optional dependency can fail on odd archives
+        report.error = str(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    _apply_external_summary(
+        report,
+        binaries=binaries,
+        scripts=scripts,
+        total=total,
+        max_ratio=max_ratio,
+        label=label,
+        max_uncompressed_mb=max_uncompressed_mb,
+    )
+    return True
+
+
+def _inspect_rar_external(
+    data: bytes,
+    report: ArchiveReport,
+    *,
+    label: str,
+    max_entries: int,
+    max_uncompressed_mb: int,
+    extract_nested: bool,
+) -> bool:
+    """Inspect RAR through the optional ``rarfile`` package."""
+    try:
+        import rarfile  # type: ignore
+    except Exception:
+        return False
+    path = _temp_archive(data)
+    binaries: list[str] = []
+    scripts: list[str] = []
+    total = 0
+    max_ratio = 0.0
+    nested_count = 0
+    try:
+        with rarfile.RarFile(path) as archive:
+            infos = [info for info in archive.infolist() if not info.isdir()]
+            report.entries = len(infos)
+            if len(infos) > max_entries:
+                report.findings.append(
+                    _finding(
+                        "ARCH-TOO-MANY",
+                        "Архив проверен не полностью",
+                        "low",
+                        5,
+                        "Файлов больше лимита анализа; оставшаяся часть не проверялась.",
+                        f"{len(infos)} > {max_entries}",
+                        "T1499",
+                    )
+                )
+            for info in infos[:max_entries]:
+                total += int(getattr(info, "file_size", 0) or 0)
+                compress_size = int(getattr(info, "compress_size", 0) or 0)
+                if compress_size > 0:
+                    max_ratio = max(
+                        max_ratio, int(getattr(info, "file_size", 0) or 0) / compress_size
+                    )
+                _add_entry_findings(report, info.filename)
+                kind = _entry_kind(info.filename)
+                if kind == "binary":
+                    binaries.append(info.filename)
+                elif kind == "script":
+                    scripts.append(info.filename)
+                try:
+                    if info.needs_password():
+                        report.encrypted = True
+                except Exception:
+                    pass
+                if (
+                    extract_nested
+                    and _risky(info.filename)
+                    and nested_count < NESTED_MAX_FILES
+                    and int(getattr(info, "file_size", 0) or 0) <= NESTED_LIMIT_BYTES
+                    and not report.encrypted
+                ):
+                    try:
+                        payload = archive.read(info)[:NESTED_LIMIT_BYTES]
+                    except Exception:
+                        payload = b""
+                    if payload:
+                        report.nested.append((info.filename, payload))
+                        nested_count += 1
+    except Exception as exc:  # rarfile needs a working unrar/bsdtar backend
+        report.error = str(exc)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    _apply_external_summary(
+        report,
+        binaries=binaries,
+        scripts=scripts,
+        total=total,
+        max_ratio=max_ratio,
+        label=label,
+        max_uncompressed_mb=max_uncompressed_mb,
+    )
+    return True
+
+
 def inspect_archive(
     data: bytes,
     *,
@@ -563,16 +812,26 @@ def inspect_archive(
                         "",
                     )
                 )
+    elif kind == "7z":
+        if not _inspect_7z_external(
+            data,
+            report,
+            label=label,
+            max_entries=max_entries,
+            max_uncompressed_mb=max_uncompressed_mb,
+            extract_nested=extract_nested,
+        ):
+            report.findings.append(_unsupported_finding(label, kind))
+    elif kind == "rar":
+        if not _inspect_rar_external(
+            data,
+            report,
+            label=label,
+            max_entries=max_entries,
+            max_uncompressed_mb=max_uncompressed_mb,
+            extract_nested=extract_nested,
+        ):
+            report.findings.append(_unsupported_finding(label, kind))
     else:
-        report.findings.append(
-            _finding(
-                "ARCH-UNSUPPORTED",
-                "Архив не проверен",
-                "low",
-                5,
-                "Формат архива не поддерживается встроенным анализатором.",
-                f"{label or 'archive'}: {kind}",
-                "T1560.001",
-            )
-        )
+        report.findings.append(_unsupported_finding(label, kind))
     return report

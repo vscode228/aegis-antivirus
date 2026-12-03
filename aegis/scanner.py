@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Iterator
 from .config import Settings
 from .engine.archive import inspect_archive
 from .engine.content import inspect_content
+from .engine.authenticode import is_bad_status, verify_authenticode
 from .engine.hashes import hash_bytes, hash_file
 from .engine.heuristics import EXECUTABLE_EXTENSIONS, evaluate_file
 from .engine.pe import parse_pe, pe_rule_text
@@ -468,6 +469,41 @@ class Scanner:
         )
 
     # -- analysis ------------------------------------------------------
+    def _add_authenticode_finding(
+        self, findings: list[Finding], path: str
+    ) -> None:
+        info = verify_authenticode(path)
+        if not info.get("available"):
+            return
+        status = str(info.get("status") or "")
+        if is_bad_status(status):
+            findings.append(
+                Finding(
+                    rule_id="AUTHENTICODE-BAD",
+                    name="Недействительная подпись Authenticode",
+                    severity="medium",
+                    score=35,
+                    description=(
+                        "Встроенная подпись не проходит проверку Windows: "
+                        f"{status}. Файл мог быть изменён после подписи."
+                    ),
+                    evidence=f"authenticode:{status}"[:200],
+                    technique="T1553.002",
+                )
+            )
+        elif status == "valid":
+            findings.append(
+                Finding(
+                    rule_id="AUTHENTICODE-OK",
+                    name="Действительная подпись Authenticode",
+                    severity="info",
+                    score=0,
+                    description="Подпись файла проверена Windows.",
+                    evidence="authenticode:valid",
+                    technique="",
+                )
+            )
+
     def _ioc_findings(self, iocs: dict[str, list[str]]) -> list[Finding]:
         if self.storage is None or not iocs:
             return []
@@ -572,6 +608,26 @@ class Scanner:
 
         pe = parse_pe(data) if data[:2] == b"MZ" else None
         pe_valid = bool(pe and pe.get("valid"))
+        if pe_valid and pe.get("signed"):
+            self._add_authenticode_finding(findings, path)
+        if pe_valid and not hash_hit:
+            imphash = str(pe.get("imphash") or "")
+            if imphash:
+                imp_hit = self.signatures.lookup({"imphash": imphash})
+                if imp_hit:
+                    _algorithm, signature = imp_hit
+                    signature_name = signature.name
+                    findings.append(
+                        Finding(
+                            rule_id="SIG-IMPHASH",
+                            name=signature.name,
+                            severity=signature.severity,
+                            score=signature.score,
+                            description=signature.description,
+                            evidence=f"imphash:{imphash}",
+                            technique=signature.technique,
+                        )
+                    )
         for hit in evaluate_file(path, size=size, pe=pe if pe_valid else None, attributes=attributes):
             findings.append(
                 Finding(

@@ -47,6 +47,12 @@ class PeParserTests(unittest.TestCase):
         self.assertEqual(pe["import_count"], 0)
         self.assertEqual(imported_functions(pe), set())
         self.assertEqual(imported_dlls(pe), set())
+        self.assertEqual(pe["imphash"], "")
+
+    def test_imphash(self) -> None:
+        pe = parse_pe(build_pe(imports=True))
+        # md5("kernel32.createfilew")
+        self.assertEqual(pe["imphash"], "4fe4cbe3f1eef29244a0a0b01016c849")
 
     def test_signature_directory(self) -> None:
         pe = parse_pe(build_pe(signed=True))

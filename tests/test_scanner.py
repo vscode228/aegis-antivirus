@@ -103,6 +103,33 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(result.signature, "TestHash")
         self.assertIn("SIG-SHA256", {f.rule_id for f in result.findings})
 
+    def test_imphash_detection(self) -> None:
+        from tests.helpers import build_pe
+
+        imphash = "4fe4cbe3f1eef29244a0a0b01016c849"  # kernel32.createfilew
+        sigs = self.root / "imp-sigs"
+        write_signature_file(
+            sigs,
+            hashes={
+                "imphash": {
+                    imphash: {
+                        "name": "TestImphash",
+                        "severity": "high",
+                        "score": 70,
+                    }
+                }
+            },
+        )
+        store = SignatureStore(builtin_dir=sigs, user_dir=self.root / "user-imp")
+        scanner = Scanner(self.storage, store, self_paths=[str(sigs)])
+        path = self._write("sample.exe", build_pe(imports=True))
+        result = scanner.scan_file(
+            str(path), ScanOptions(use_cache=False, scan_archives=False)
+        )
+        self.assertEqual(result.signature, "TestImphash")
+        self.assertIn("SIG-IMPHASH", {f.rule_id for f in result.findings})
+        self.assertGreaterEqual(result.score, 70)
+
     def test_allowlist_overrides_detection(self) -> None:
         payload = b"hash detection payload"
         digest = hashlib.sha256(payload).hexdigest()

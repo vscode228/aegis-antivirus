@@ -226,9 +226,9 @@ class HashSignature:
 
 
 class HashDatabase:
-    """Lookup table for MD5 / SHA-1 / SHA-256 indicators."""
+    """Lookup table for MD5 / SHA-1 / SHA-256 / imphash indicators."""
 
-    ALGORITHMS = ("md5", "sha1", "sha256")
+    ALGORITHMS = ("md5", "sha1", "sha256", "imphash")
 
     def __init__(self) -> None:
         self._tables: dict[str, dict[str, HashSignature]] = {

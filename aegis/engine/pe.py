@@ -132,7 +132,34 @@ def _entropy_of(data: bytes, offset: int, size: int) -> float:
 
 
 def is_pe(data: bytes) -> bool:
-    return len(data) >= 0x40 and data[:2] == b"MZ" and b"PE\0\0" in data[:0x1000]
+    return len(data) >= 0x40 and data[:2] == b"MZ"
+
+
+def import_hash(imports: dict[str, list[str]]) -> str:
+    """Compute the standard imphash (md5 of sorted import list).
+
+    Mirrors the widely used ``pefile`` algorithm: ``dll.function`` pairs are
+    lowercased, the DLL extension is dropped and ordinals become ``ordN``.
+    """
+    if not imports:
+        return ""
+    import hashlib
+
+    parts: list[str] = []
+    for dll, functions in imports.items():
+        name = dll.lower()
+        for suffix in (".dll", ".ocx", ".sys", ".drv"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        for function in functions:
+            lower = function.lower()
+            if lower.startswith("ordinal_"):
+                lower = "ord" + lower[len("ordinal_"):]
+            parts.append(f"{name}.{lower}")
+    if not parts:
+        return ""
+    return hashlib.md5(",".join(parts).encode("utf-8")).hexdigest()
 
 
 def parse_pe(data: bytes) -> dict[str, Any]:
@@ -154,6 +181,7 @@ def parse_pe(data: bytes) -> dict[str, Any]:
         "imports": {},
         "import_count": 0,
         "dll_count": 0,
+        "imphash": "",
         "export_count": 0,
         "overlay_size": 0,
         "signed": False,
@@ -348,6 +376,7 @@ def parse_pe(data: bytes) -> dict[str, Any]:
     result["imports"] = imports
     result["dll_count"] = len(imports)
     result["import_count"] = sum(len(v) for v in imports.values())
+    result["imphash"] = import_hash(imports)
 
     # -- exports, directories, overlay ---------------------------------
     export_rva, export_size = directories.get(0, (0, 0))
