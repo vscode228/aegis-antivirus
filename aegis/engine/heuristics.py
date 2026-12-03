@@ -222,27 +222,35 @@ def evaluate_file(
         return hits
 
     # -- PE structure --------------------------------------------------
-    if pe.get("packer"):
+    packer = str(pe.get("packer") or "")
+    is_upx = packer.lower() == "upx"
+    if packer:
         hits.append(
             _hit(
                 "HEUR-PACKER",
                 "Упаковщик или протектор",
                 "high",
-                34,
+                20 if is_upx else 34,
                 "Секции соответствуют известному упаковщику; код скрыт.",
-                str(pe.get("packer")),
+                packer,
                 "T1027.002",
             )
         )
     wx_sections = pe.get("wx_sections") or []
     if wx_sections:
         large = size >= LARGE_FILE_BYTES
+        if is_upx:
+            severity, score = "low", 8
+        elif large:
+            severity, score = "medium", 18
+        else:
+            severity, score = "high", 30
         hits.append(
             _hit(
                 "HEUR-WX",
                 "Секция одновременно записываемая и исполняемая",
-                "medium" if large else "high",
-                18 if large else 30,
+                severity,
+                score,
                 "W+X-секция типична для самомодифицирующегося кода, но встречается и в больших легитимных приложениях.",
                 ", ".join(wx_sections[:6]),
                 "T1027",
@@ -254,8 +262,8 @@ def evaluate_file(
             _hit(
                 "HEUR-ENTROPY",
                 "Очень высокая энтропия секции",
-                "medium",
-                15,
+                "low" if is_upx else "medium",
+                6 if is_upx else 15,
                 "Секция выглядит сжатой или зашифрованной.",
                 f"{max_entropy:.2f} бит/байт",
                 "T1027.002",

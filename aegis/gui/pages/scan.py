@@ -44,6 +44,7 @@ class ScanPage(BasePage):
         self.files_seen = 0
         self.threats_seen = 0
         self.suspicious_seen = 0
+        self.results_by_iid: dict[str, Any] = {}
 
         wrap = tk.Frame(self, bg=COLORS["bg"])
         wrap.pack(fill="both", expand=True, padx=28, pady=24)
@@ -150,6 +151,14 @@ class ScanPage(BasePage):
             state="disabled",
         )
         self.open_btn.pack(side="right")
+        self.trust_btn = ttk.Button(
+            top,
+            text="Доверять файл",
+            style="Ghost.TButton",
+            command=self.trust_selected,
+            state="disabled",
+        )
+        self.trust_btn.pack(side="right", padx=(0, 8))
 
         self.table = DataTable(
             results_card.body,
@@ -163,6 +172,7 @@ class ScanPage(BasePage):
             height=10,
         )
         self.table.pack(fill="both", expand=True)
+        self.table.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.summary_label = muted_label(
             results_card.body, "Пока ничего не проверено.", bg=COLORS["surface"]
         )
@@ -243,6 +253,8 @@ class ScanPage(BasePage):
             scan_archives=self.archives_var.get(),
         )
         self.table.clear()
+        self.results_by_iid.clear()
+        self.trust_btn.configure(state="disabled")
         self.files_seen = self.threats_seen = self.suspicious_seen = 0
         self.counter_label.configure(text="Файлов: 0 · угроз: 0 · подозрительных: 0")
         self.current_label.configure(text="Запускаю...")
@@ -296,6 +308,64 @@ class ScanPage(BasePage):
             self.current_label.configure(text="Останавливаю после текущего файла...")
             self.stop_btn.configure(state="disabled")
 
+    def _on_select(self, _event: Any = None) -> None:
+        iid = self.table.selected_iid()
+        result = self.results_by_iid.get(iid or "")
+        can_trust = bool(
+            result
+            and result.sha256
+            and result.verdict in ("malicious", "suspicious")
+        )
+        self.trust_btn.configure(state="normal" if can_trust else "disabled")
+
+    def trust_selected(self) -> None:
+        """Allowlist the selected finding by SHA-256."""
+        iid = self.table.selected_iid()
+        result = self.results_by_iid.get(iid or "")
+        if result is None:
+            return
+        if not result.sha256:
+            messagebox.showerror(
+                "Aegis", "Для этого файла не удалось вычислить SHA-256."
+            )
+            return
+        confirmed = messagebox.askyesno(
+            "Aegis",
+            "Добавить файл в белый список по SHA-256?\n\n"
+            f"{result.path}\n\n{result.sha256}\n\n"
+            "Файл перестанет считаться угрозой, пока его содержимое не изменится.",
+        )
+        if not confirmed:
+            return
+        try:
+            self.app.storage.add_allow(
+                result.sha256, note=f"GUI allowlist: {result.path}"
+            )
+            self.app.storage.log_event(
+                f"Файл добавлен в белый список: {result.path}",
+                level="success",
+                category="allowlist",
+            )
+        except Exception as exc:  # pragma: no cover - defensive GUI path
+            messagebox.showerror("Aegis", f"Не удалось добавить в белый список:\n{exc}")
+            return
+        self.table.tree.item(
+            iid,
+            values=(
+                "Доверен",
+                result.score,
+                _short(result.path, 100),
+                "Добавлен в белый список",
+                "",
+            ),
+            tags=("clean",),
+        )
+        self.results_by_iid.pop(iid, None)
+        self.trust_btn.configure(state="disabled")
+        self.app.set_status(
+            f"В белый список добавлен: {os.path.basename(result.path)}", "ok"
+        )
+
     def on_progress(self, data: Any) -> None:
         index, path, result = data
         self.files_seen = index
@@ -307,7 +377,7 @@ class ScanPage(BasePage):
             top = result.top_finding()
             threat = result.signature or (top.name if top else result.verdict)
             if len(self.table.tree.get_children()) < 1000:
-                self.table.add(
+                iid = self.table.add(
                     [
                         "Угроза" if result.verdict == "malicious" else "Подозрительный",
                         result.score,
@@ -317,6 +387,7 @@ class ScanPage(BasePage):
                     ],
                     tags=(result.verdict,),
                 )
+                self.results_by_iid[iid] = result
                 children = self.table.tree.get_children()
                 if children:
                     self.table.tree.see(children[-1])
