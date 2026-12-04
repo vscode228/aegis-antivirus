@@ -19,6 +19,8 @@ from .db import Storage
 from . import feeds
 from .feeds import FeedError
 from .guard import Guard
+from . import response
+from .response import ResponseError
 from .monitor import DirectoryMonitor, FileEvent
 from . import packs
 from .packs import PackError
@@ -676,6 +678,58 @@ def cmd_feeds(args: argparse.Namespace) -> int:
         storage.close()
 
 
+def cmd_response(args: argparse.Namespace) -> int:
+    storage = None
+    try:
+        if args.raction == "kill":
+            try:
+                result = response.kill_process(args.pid)
+            except ResponseError as exc:
+                print(f"Ошибка: {exc}")
+                return 1
+            if args.json:
+                _json(result)
+            else:
+                print(f"Процесс {result['pid']} завершён.")
+            return 0
+        if args.raction == "quarantine":
+            storage = _make_storage(args)
+            try:
+                result = response.quarantine_path(
+                    storage,
+                    args.path,
+                    threat_name=args.threat_name,
+                    severity=args.severity,
+                    note=args.note,
+                )
+            except ResponseError as exc:
+                print(f"Ошибка: {exc}")
+                return 1
+            if args.json:
+                _json(result)
+            else:
+                print(
+                    f"В карантин: {result['original_path']} "
+                    f"(id {result['id']}, sha256 {result['sha256'][:12]}…)"
+                )
+            return 0
+        if args.raction == "restore":
+            storage = _make_storage(args)
+            try:
+                destination = response.restore_quarantine(
+                    storage, args.item_id, *([args.target] if args.target else [])
+                )
+            except ResponseError as exc:
+                print(f"Ошибка: {exc}")
+                return 1
+            print(f"Восстановлено: {destination}")
+            return 0
+        return 2
+    finally:
+        if storage is not None:
+            storage.close()
+
+
 
 RISK_LABELS = {
     "critical": "критично",
@@ -1173,6 +1227,22 @@ def build_parser() -> argparse.ArgumentParser:
     fimport.add_argument("--source", default="")
     feeds_parser.add_argument("--db", help=argparse.SUPPRESS)
 
+    response_parser = sub.add_parser("response", help="действия реагирования")
+    rsub = response_parser.add_subparsers(dest="raction", required=True)
+    rkill = rsub.add_parser("kill", help="завершить процесс по PID")
+    rkill.add_argument("pid", type=int)
+    rkill.add_argument("--json", action="store_true")
+    rq = rsub.add_parser("quarantine", help="отправить файл в карантин")
+    rq.add_argument("path")
+    rq.add_argument("--threat-name", default="Ручной карантин")
+    rq.add_argument("--severity", default="high", choices=["low", "medium", "high", "critical"])
+    rq.add_argument("--note", default="")
+    rq.add_argument("--json", action="store_true")
+    rr = rsub.add_parser("restore", help="восстановить файл из карантина")
+    rr.add_argument("item_id", type=int)
+    rr.add_argument("--target", default="")
+    response_parser.add_argument("--db", help=argparse.SUPPRESS)
+
     sub.add_parser("doctor", help="диагностика установки")
     sub.add_parser("version", help="версия")
     gui = sub.add_parser("gui", help="открыть приложение")
@@ -1216,6 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
         "report": cmd_report,
         "signatures": cmd_signatures,
         "feeds": cmd_feeds,
+        "response": cmd_response,
         "doctor": cmd_doctor,
         "gui": cmd_gui,
     }
