@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable
 from .behavior import BehaviorEvent, BehaviorMonitor
 from .canary import CanaryAlert, CanaryManager
 from .config import Settings
+from .network import NetworkMonitor
 from .realtime import RealtimeWatcher
 from .scanner import ScanOptions, default_quick_targets
 
@@ -65,6 +66,7 @@ class Guard:
         use_native: bool | None = None,
         behavior: bool | None = None,
         canary: bool | None = None,
+        network: bool | None = None,
     ):
         self.storage = storage
         self.scanner = scanner
@@ -114,6 +116,14 @@ class Guard:
         )
         self.canary = CanaryManager(
             paths=settings.canary_paths or None,
+        )
+        self.network_enabled = (
+            settings.guard_network if network is None else bool(network)
+        )
+        self.network = NetworkMonitor(
+            storage,
+            interval=settings.network_interval_s,
+            on_finding=self._on_network,
         )
         self._lock = threading.RLock()
         self.alerts: list[GuardAlert] = []
@@ -199,6 +209,17 @@ class Guard:
             )
         )
 
+    def _on_network(self, finding: dict[str, Any]) -> None:
+        self._remember(
+            GuardAlert(
+                kind="network",
+                title=str(finding.get("name", "Сетевое подключение")),
+                detail=str(finding.get("evidence", "")),
+                severity=str(finding.get("severity", "high")),
+                data=finding,
+            )
+        )
+
     # -- lifecycle -----------------------------------------------------
     def install_canary(self) -> int:
         if not self.canary_enabled:
@@ -245,6 +266,11 @@ class Guard:
         self.install_canary()
         self.scan_processes()
         self.verify_canary()
+        if self.network_enabled:
+            try:
+                self.network.poll_once()
+            except Exception as exc:
+                self.last_error = str(exc)
         try:
             self.watcher.poll_snapshot()
         except Exception as exc:
@@ -261,6 +287,8 @@ class Guard:
             self.scan_processes()
             if self.behavior_enabled:
                 self.behavior.start()
+            if self.network_enabled:
+                self.network.start()
             self.watcher.start()
             if self.storage is not None:
                 try:
@@ -283,6 +311,11 @@ class Guard:
         except Exception:
             pass
         try:
+            if self.network_enabled:
+                self.network.stop(timeout=timeout)
+        except Exception:
+            pass
+        try:
             self.watcher.stop(timeout=timeout)
         except Exception:
             pass
@@ -296,7 +329,11 @@ class Guard:
 
     @property
     def running(self) -> bool:
-        return bool(self.watcher.running or self.behavior.running)
+        return bool(
+            self.watcher.running
+            or self.behavior.running
+            or self.network.running
+        )
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
@@ -307,8 +344,10 @@ class Guard:
             "files_scanned": self.files_scanned,
             "behavior": self.behavior_enabled,
             "canary": self.canary_enabled,
+            "network": self.network_enabled,
             "watcher": self.watcher.stats(),
             "behavior_stats": self.behavior.stats(),
+            "network_stats": self.network.stats(),
             "canary_stats": (
                 self.canary.status()
                 if self.canary_enabled

@@ -51,6 +51,7 @@ DISPATCH = {
     "web_done": ("protection", "on_web_done"),
     "rootkit_done": ("protection", "on_rootkit_done"),
     "schedule_done": ("protection", "on_schedule_done"),
+    "network_done": ("protection", "on_network_done"),
     "db_event": ("databases", "on_event"),
 }
 

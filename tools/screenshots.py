@@ -62,7 +62,7 @@ BENIGN_FILES = {
     "data.json": '{\n  "app": "aegis",\n  "mode": "sample",\n  "clean": true\n}\n',
     "config.json": '{\n  "theme": "dark",\n  "language": "ru",\n  "checks": 4\n}\n',
     "changelog.txt": (
-        "1.6.0\n"
+        "1.7.0\n"
         "- real-time shield\n"
         "- behaviour and canary files\n"
         "- web and document checks\n"

@@ -24,6 +24,9 @@ from .response import ResponseError
 from . import rootkit
 from . import scheduler
 from .scheduler import ScheduleError
+from . import network as network_shield
+from . import reputation
+from .reputation import ReputationError
 from .monitor import DirectoryMonitor, FileEvent
 from . import packs
 from .packs import PackError
@@ -830,6 +833,61 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
 
 
+def cmd_network(args: argparse.Namespace) -> int:
+    storage = None
+    try:
+        storage = _make_storage(args)
+        report = network_shield.scan_network(storage, limit=args.limit)
+    finally:
+        if storage is not None:
+            storage.close()
+    if args.json:
+        _json(report)
+        return 0 if report["verdict"] == "clean" else 1
+    print(
+        f"Сетевой щит: {report['verdict']} · score {report['score']} · "
+        f"соединений {report['connections']} (публичных {report['public']})"
+    )
+    if not report["findings"]:
+        print("Подключений к известным C2 не найдено.")
+    for item in report["findings"]:
+        print(f"  [{item['severity']}] {item['name']}: {item['evidence']}")
+    for error in report["errors"]:
+        print(f"  ! {error}")
+    return 0 if report["verdict"] == "clean" else 1
+
+
+def cmd_reputation(args: argparse.Namespace) -> int:
+    key = args.vt_key or os.environ.get("VIRUSTOTAL_API_KEY", "")
+    try:
+        result = reputation.check_target(args.target, key)
+    except ReputationError as exc:
+        print(f"Ошибка репутации: {exc}")
+        return 2
+    if args.json:
+        _json(result)
+    else:
+        labels = {
+            "clean": "чисто",
+            "suspicious": "подозрительно",
+            "malicious": "опасно",
+            "unknown": "нет данных",
+        }
+        label = labels.get(result["verdict"], result["verdict"])
+        print(
+            f"VirusTotal: {label} · {result['malicious']}/{result['total']} "
+            f"детектов · SHA-256 {result['sha256']}"
+        )
+        if result.get("name"):
+            print(f"  имя: {result['name']}")
+        if result.get("threat"):
+            print(f"  семейство: {result['threat']}")
+        if result.get("type"):
+            print(f"  тип: {result['type']}")
+        print("  отправлялся только SHA-256, файл не загружался.")
+    return 1 if result["verdict"] in ("malicious", "suspicious") else 0
+
+
 RISK_LABELS = {
     "critical": "критично",
     "high": "высоко",
@@ -906,6 +964,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
             auto_quarantine=args.quarantine or settings.guard_quarantine,
             behavior=not args.no_behavior,
             canary=not args.no_canary,
+            network=True if args.network else None,
             use_native=not args.no_native,
         )
         if not paths:
@@ -1248,6 +1307,7 @@ def build_parser() -> argparse.ArgumentParser:
     guard.add_argument("--quarantine", action="store_true", help="изолировать находки")
     guard.add_argument("--no-behavior", action="store_true", help="без монитора процессов")
     guard.add_argument("--no-canary", action="store_true", help="без canary-файлов")
+    guard.add_argument("--network", action="store_true", help="сетевой щит: IOC по соединениям")
     guard.add_argument("--no-native", action="store_true", help="только polling")
     guard.add_argument("--json", action="store_true", help="JSON-вывод")
 
@@ -1377,6 +1437,21 @@ def build_parser() -> argparse.ArgumentParser:
     srem.add_argument("--name", default="scan")
     srem.add_argument("--json", action="store_true")
 
+    network_parser = sub.add_parser(
+        "network", help="проверить активные соединения по IOC-фидам"
+    )
+    network_parser.add_argument("--limit", type=int, default=2000)
+    network_parser.add_argument("--json", action="store_true")
+
+    reputation_parser = sub.add_parser(
+        "reputation", help="репутация файла или SHA-256 в VirusTotal"
+    )
+    reputation_parser.add_argument("target", help="путь к файлу или SHA-256")
+    reputation_parser.add_argument(
+        "--vt-key", default="", help="API-ключ VirusTotal (или VIRUSTOTAL_API_KEY)"
+    )
+    reputation_parser.add_argument("--json", action="store_true")
+
     sub.add_parser("doctor", help="диагностика установки")
     sub.add_parser("version", help="версия")
     gui = sub.add_parser("gui", help="открыть приложение")
@@ -1423,6 +1498,8 @@ def main(argv: list[str] | None = None) -> int:
         "response": cmd_response,
         "rootkit": cmd_rootkit,
         "schedule": cmd_schedule,
+        "network": cmd_network,
+        "reputation": cmd_reputation,
         "doctor": cmd_doctor,
         "gui": cmd_gui,
     }

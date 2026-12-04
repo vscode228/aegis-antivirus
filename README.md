@@ -39,8 +39,10 @@
 | **Реагирование** | `aegis response`: завершение процесса, ручной карантин и восстановление |
 | **Анти-rootkit** | `aegis rootkit`: скрытые процессы (native vs WMI) и подписи драйверов ядра |
 | **Планировщик** | `aegis schedule`: ежедневный/еженедельный/ежечасный скан через schtasks или cron |
+| **Сетевой щит** | `aegis network`: активные соединения и совпадения с IOC C2 (Feodo/ThreatFox/URLhaus) |
+| **Репутация** | `aegis reputation`: VirusTotal по SHA-256, файл не загружается |
 | **Отчёты** | HTML и JSON с экранированием, статистикой и IOC |
-| **CLI + GUI** | 19 команд CLI и 11 страниц GUI с единым движком |
+| **CLI + GUI** | 21 команда CLI и 11 страниц GUI с единым движком |
 
 ## Скриншоты
 
@@ -90,6 +92,7 @@ python -m aegis web "https://example.com/login"
 python -m aegis selfcheck
 python -m aegis audit
 python -m aegis rootkit
+python -m aegis network
 python -m aegis schedule list
 python -m aegis doctor
 ```
@@ -120,6 +123,8 @@ aegis feeds update|status|import
 aegis response kill <pid>|quarantine <path>|restore <id>
 aegis rootkit [--no-processes] [--no-drivers] [--limit N] [--json]
 aegis schedule add|list|remove
+aegis network [--limit N] [--json]
+aegis reputation <файл|sha256> [--vt-key KEY] [--json]
 aegis doctor
 aegis version
 aegis gui
@@ -157,6 +162,19 @@ aegis rootkit --no-drivers
 aegis schedule add --schedule daily --at 03:00
 aegis schedule list
 aegis schedule remove --name scan
+```
+
+### Сеть и репутация
+
+```powershell
+# активные соединения против IOC Feodo/ThreatFox/URLhaus
+aegis network --json
+aegis guard "$env:USERPROFILE\Downloads" --network
+
+# VirusTotal: передаётся только SHA-256
+$env:VIRUSTOTAL_API_KEY = "..."
+aegis reputation "C:\Users\Public\Downloads\setup.exe"
+aegis reputation <sha256> --json
 ```
 
 Подробное сравнение с массовыми антивирусами и список отложенных функций —

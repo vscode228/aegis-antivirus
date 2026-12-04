@@ -118,6 +118,31 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(guard.run_once(), [])
         self.assertEqual(guard.stats()["files_scanned"], 0)
 
+    def test_network_finding_creates_alert(self) -> None:
+        alerts = []
+        guard = self.make_guard(FakeScanner(), behavior=False, network=False)
+        guard.on_alert = alerts.append
+        guard._on_network(
+            {
+                "rule_id": "NET-C2-CONNECTION",
+                "name": "Подключение к известному C2",
+                "severity": "high",
+                "score": 65,
+                "evidence": "203.0.113.7:443 pid=42 ESTABLISHED",
+                "remote_ip": "203.0.113.7",
+            }
+        )
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].kind, "network")
+        self.assertEqual(alerts[0].severity, "high")
+        self.assertIn("203.0.113.7", alerts[0].detail)
+        self.assertTrue(any(category == "network" for _, _, category in self.storage.events))
+
+    def test_network_is_disabled_by_default(self) -> None:
+        guard = self.make_guard(FakeScanner(), behavior=False)
+        self.assertFalse(guard.stats()["network"])
+        self.assertFalse(guard.stats()["network_stats"]["running"])
+
 
 if __name__ == "__main__":
     unittest.main()

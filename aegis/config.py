@@ -116,6 +116,8 @@ class Settings:
     guard_quarantine: bool = False
     guard_behavior: bool = True
     guard_canary: bool = True
+    guard_network: bool = False
+    network_interval_s: float = 30.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -209,6 +211,15 @@ class Settings:
                 data.get("guard_behavior"), base.guard_behavior
             ),
             guard_canary=_as_bool(data.get("guard_canary"), base.guard_canary),
+            guard_network=_as_bool(
+                data.get("guard_network"), base.guard_network
+            ),
+            network_interval_s=_as_float(
+                data.get("network_interval_s"),
+                base.network_interval_s,
+                5.0,
+                3600.0,
+            ),
         ).clamp()
 
     def clamp(self) -> "Settings":

@@ -10,6 +10,7 @@ from tkinter import ttk
 from typing import Any
 
 from ... import rootkit, scheduler
+from ... import network as network_shield
 from ...canary import CanaryManager, default_canary_paths
 from ...guard import Guard
 from ...report import fmt_time
@@ -44,6 +45,7 @@ class ProtectionPage(BasePage):
         self._url_running = False
         self._rootkit_running = False
         self._schedule_running = False
+        self._network_running = False
         settings = self.app.app_config.settings
         self.var_realtime = tk.BooleanVar(value=bool(settings.realtime_enabled))
         self.var_behavior = tk.BooleanVar(value=bool(settings.behavior_enabled))
@@ -168,6 +170,10 @@ class ProtectionPage(BasePage):
         ttk.Button(
             head, text="Очистить", style="Ghost.TButton", command=self.clear_journal
         ).pack(side="right")
+        self.network_btn = ttk.Button(
+            head, text="Сеть", style="Ghost.TButton", command=self.run_network
+        )
+        self.network_btn.pack(side="right", padx=(0, 6))
         self.journal = tk.Text(
             journal_card.body,
             bg=COLORS["surface"],
@@ -234,7 +240,7 @@ class ProtectionPage(BasePage):
         web_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
         tk.Label(
             web_card.body,
-            text="Проверка ссылки",
+            text="Ссылки и сеть",
             bg=COLORS["surface"],
             fg=COLORS["text"],
             font=FONTS["h3"],
@@ -495,6 +501,41 @@ class ProtectionPage(BasePage):
         name = data.get("name", "Aegis-daily")
         self._append(f"Планировщик: задача {name} создана", "ok")
         self.app.set_status("Ежедневный скан запланирован", "ok")
+
+    def run_network(self) -> None:
+        if self._network_running:
+            return
+        self._network_running = True
+        self.network_btn.configure(state="disabled")
+        self.app.set_status("Сетевой щит: проверка...", "info")
+
+        def worker() -> None:
+            try:
+                report = network_shield.scan_network(self.app.storage)
+                self.app.post("network_done", report)
+            except Exception as exc:
+                self.app.post("network_done", {"error": str(exc)})
+
+        threading.Thread(target=worker, name="aegis-network", daemon=True).start()
+
+    def on_network_done(self, payload: Any) -> None:
+        self._network_running = False
+        try:
+            self.network_btn.configure(state="normal")
+        except tk.TclError:
+            return
+        data = payload or {}
+        if data.get("error"):
+            self.app.set_status(f"Сетевой щит: {data['error']}", "bad")
+            return
+        verdict = str(data.get("verdict", "clean"))
+        findings = data.get("findings") or []
+        label = {"clean": "чисто", "suspicious": "подозрительно", "malicious": "опасно"}.get(verdict, verdict)
+        self._append(
+            f"Сетевой щит: {label}, соединений {data.get('connections', 0)}, находок {len(findings)}",
+            "ok" if verdict == "clean" else "bad",
+        )
+        self.app.set_status(f"Сетевой щит: {label}", "ok" if verdict == "clean" else "bad")
 
     def install_canary(self) -> None:
         try:

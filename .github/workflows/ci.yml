@@ -58,6 +58,7 @@ jobs:
         run: |
           python -m aegis version
           python -m aegis signatures --json
+          python -m aegis network --json
           python -m aegis doctor
 
   package:
