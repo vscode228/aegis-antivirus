@@ -3,6 +3,35 @@
 Все заметные изменения проекта. Формат — [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версии — [SemVer](https://semver.org/lang/ru/).
 
+## [1.6.0] — 2026-12-04
+
+### Добавлено
+
+- **Anti-rootkit-lite** (`aegis rootkit`, страница «Защита»): сравнение
+  нативного снимка процессов с WMI и проверка подписей драйверов ядра.
+  Без прав администратора severity понижается. Всё on-demand, без драйвера.
+- **Планировщик сканов** (`aegis schedule add/list/remove`, кнопка в GUI):
+  Windows `schtasks`, POSIX `crontab`, ежедневно/еженедельно/ежечасно/при
+  входе. Тесты только строят команды, реальные задачи не создаются.
+- **Каталожные подписи Windows**: `notepad.exe`, `cmd.exe`, `powershell.exe`
+  и другие компоненты System32 теперь проверяются через `CryptCATAdmin*` +
+  `WinVerifyTrust` (`WTD_CHOICE_CATALOG`) и считаются доверенными.
+- **Расширенный MalwareBazaar**: MD5/SHA-1/SHA-256/imphash, `recent_detections`,
+  `get_info`, `get_imphash`, метаданные CSCB. `get_file` по-прежнему запрещён.
+- `AUTHENTICODE-OK` теперь различает `embedded` и `catalog`.
+
+### Изменено
+
+- **Сильно меньше ложных срабатываний**: валидная подпись (встроенная или
+  каталожная) демотирует широкие эвристики и строковые совпадения до `info/0`.
+  Хэш, imphash, YARA, IOC и allowlist не демотируются никогда.
+- Эвристики ослаблены: `HEUR-PACKER` 10/18, `HEUR-WX` 26, `HEUR-ENTROPY` 12,
+  `HEUR-NO-IMPORTS` 18, `HEUR-INJECTION` 32.
+- IOC-совпадение в текстовом файле даёт score 45 только при executable-
+  контексте, ≥2 совпадениях или пометке malware; иначе `info/0`.
+- Вердикт `malicious` по critical требует `score > 0`.
+- 349 тестов: rootkit, планировщик, каталожные подписи, доверие по подписи.
+
 ## [1.5.0] — 2026-12-04
 
 ### Добавлено

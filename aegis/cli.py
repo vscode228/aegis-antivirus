@@ -21,6 +21,9 @@ from .feeds import FeedError
 from .guard import Guard
 from . import response
 from .response import ResponseError
+from . import rootkit
+from . import scheduler
+from .scheduler import ScheduleError
 from .monitor import DirectoryMonitor, FileEvent
 from . import packs
 from .packs import PackError
@@ -574,9 +577,23 @@ def cmd_signatures(args: argparse.Namespace) -> int:
                 print(f"Ошибка импорта IOC: {exc}")
                 return 1
         if args.mb_key:
+            query = args.mb_query or "recent"
             try:
-                items = feeds.malwarebazaar_hashes(args.mb_key, limit=args.mb_limit)
-                target = USER_SIGNATURES_DIR / "malwarebazaar.json"
+                if query == "info":
+                    items = feeds.malwarebazaar_info(args.mb_key, args.mb_hash)
+                elif query == "imphash":
+                    items = feeds.malwarebazaar_by_imphash(
+                        args.mb_key, args.mb_imphash, limit=args.mb_limit
+                    )
+                elif query == "detections":
+                    items = feeds.malwarebazaar_recent_detections(
+                        args.mb_key, hours=args.mb_hours, limit=args.mb_limit
+                    )
+                else:
+                    items = feeds.malwarebazaar_hashes(
+                        args.mb_key, limit=args.mb_limit
+                    )
+                target = USER_SIGNATURES_DIR / f"malwarebazaar-{query}.json"
                 details["malwarebazaar"] = feeds.write_hash_rules(items, target)
                 changed = True
             except (FeedError, OSError) as exc:
@@ -728,6 +745,88 @@ def cmd_response(args: argparse.Namespace) -> int:
     finally:
         if storage is not None:
             storage.close()
+
+
+def cmd_rootkit(args: argparse.Namespace) -> int:
+    report = rootkit.scan_rootkit(
+        include_processes=not args.no_processes,
+        include_drivers=not args.no_drivers,
+        driver_limit=args.limit,
+    )
+    if args.json:
+        _json(report)
+        return 0 if report["verdict"] == "clean" else 1
+    if not report["available"]:
+        print("Anti-rootkit доступен только на Windows.")
+        return 1
+    print(
+        f"Anti-rootkit: {report['verdict']} · score {report['score']}"
+        + ("" if report["elevated"] else " · без прав администратора")
+    )
+    if not report["findings"]:
+        print("Скрытых процессов и проблемных драйверов не найдено.")
+    for item in report["findings"]:
+        print(
+            f"  [{item['severity']}] {item['name']}: {item['evidence']}"
+        )
+    for error in report["errors"]:
+        print(f"  ! {error}")
+    return 0 if report["verdict"] == "clean" else 1
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    try:
+        if args.saction == "list":
+            tasks = scheduler.list_tasks()
+            if args.json:
+                _json(tasks)
+                return 0
+            if not tasks:
+                print("Запланированных сканов нет.")
+            for task in tasks:
+                print(
+                    f"  {task.get('name')}: "
+                    f"{task.get('next_run') or task.get('line') or ''}"
+                )
+            return 0
+        if args.saction == "add":
+            try:
+                executable, base = scheduler.scan_executable(args.exe)
+            except ScheduleError as exc:
+                print(f"Ошибка расписания: {exc}")
+                return 1
+            if args.paths:
+                base += " " + " ".join(f'"{path}"' for path in args.paths)
+            result = scheduler.install(
+                args.name,
+                executable,
+                base,
+                schedule=args.schedule,
+                at=args.at,
+                interval=args.interval,
+            )
+            if args.json:
+                _json(result)
+            else:
+                print(
+                    f"Задача {result['name']} создана "
+                    f"({result['backend']}, {args.schedule})."
+                )
+            return 0
+        if args.saction == "remove":
+            result = scheduler.remove(args.name)
+            if args.json:
+                _json(result)
+            else:
+                print(
+                    f"Задача {result['name']} "
+                    + ("удалена." if result["removed"] else "не найдена.")
+                )
+            return 0
+        return 2
+    except ScheduleError as exc:
+        print(f"Ошибка расписания: {exc}")
+        return 1
 
 
 
@@ -1212,6 +1311,15 @@ def build_parser() -> argparse.ArgumentParser:
     signatures.add_argument("--source", default="", help="имя источника IOC")
     signatures.add_argument("--mb-key", default="", help="Auth-Key MalwareBazaar")
     signatures.add_argument("--mb-limit", type=int, default=1000)
+    signatures.add_argument(
+        "--mb-query",
+        choices=["recent", "detections", "info", "imphash"],
+        default="recent",
+        help="тип запроса MalwareBazaar",
+    )
+    signatures.add_argument("--mb-hours", type=int, default=24, help="окно recent_detections")
+    signatures.add_argument("--mb-hash", default="", help="SHA-256 для get_info")
+    signatures.add_argument("--mb-imphash", default="", help="imphash для get_imphash")
     signatures.add_argument("--yara-status", action="store_true")
     signatures.add_argument("--json", action="store_true")
 
@@ -1242,6 +1350,32 @@ def build_parser() -> argparse.ArgumentParser:
     rr.add_argument("item_id", type=int)
     rr.add_argument("--target", default="")
     response_parser.add_argument("--db", help=argparse.SUPPRESS)
+
+    rootkit_parser = sub.add_parser(
+        "rootkit", help="проверка скрытых процессов и драйверов"
+    )
+    rootkit_parser.add_argument("--no-processes", action="store_true")
+    rootkit_parser.add_argument("--no-drivers", action="store_true")
+    rootkit_parser.add_argument("--limit", type=int, default=300)
+    rootkit_parser.add_argument("--json", action="store_true")
+
+    schedule_parser = sub.add_parser("schedule", help="расписание быстрых сканов")
+    ssub = schedule_parser.add_subparsers(dest="saction", required=True)
+    slist = ssub.add_parser("list", help="показать задачи")
+    slist.add_argument("--json", action="store_true")
+    sadd = ssub.add_parser("add", help="создать задачу")
+    sadd.add_argument("--name", default="scan")
+    sadd.add_argument("--exe", default="", help="исполняемый файл Aegis")
+    sadd.add_argument(
+        "--schedule", choices=list(scheduler.SCHEDULES), default="daily"
+    )
+    sadd.add_argument("--at", default="03:00", help="время HH:MM")
+    sadd.add_argument("--interval", type=int, default=1, help="часы для hourly")
+    sadd.add_argument("paths", nargs="*", help="папки для быстрого скана")
+    sadd.add_argument("--json", action="store_true")
+    srem = ssub.add_parser("remove", help="удалить задачу")
+    srem.add_argument("--name", default="scan")
+    srem.add_argument("--json", action="store_true")
 
     sub.add_parser("doctor", help="диагностика установки")
     sub.add_parser("version", help="версия")
@@ -1287,6 +1421,8 @@ def main(argv: list[str] | None = None) -> int:
         "signatures": cmd_signatures,
         "feeds": cmd_feeds,
         "response": cmd_response,
+        "rootkit": cmd_rootkit,
+        "schedule": cmd_schedule,
         "doctor": cmd_doctor,
         "gui": cmd_gui,
     }

@@ -33,12 +33,14 @@
 | **Аудит системы** | Автозапуск, службы, планировщик, hosts, прокси, Defender, брандмауэр, UAC |
 | **История** | SQLite: сканы, результаты, кэш, белый список, события, карантин |
 | **Доверие файлу** | Кнопка в результатах скана добавляет SHA-256 в белый список и пишет событие |
-| **PE-анализ** | Authenticode через WinVerifyTrust, imphash, импорты, секции, энтропия, упаковщики |
+| **PE-анализ** | Authenticode через WinVerifyTrust (встроенные и каталожные подписи Windows), imphash, импорты, секции, энтропия, упаковщики |
 | **Архивы** | ZIP/TAR/gzip/bzip2/xz + опционально 7z и RAR (py7zr, rarfile) |
 | **Базы** | Подписанные Ed25519-паки, IOC-фиды, NIST NSRL known-good и YARA |
 | **Реагирование** | `aegis response`: завершение процесса, ручной карантин и восстановление |
+| **Анти-rootkit** | `aegis rootkit`: скрытые процессы (native vs WMI) и подписи драйверов ядра |
+| **Планировщик** | `aegis schedule`: ежедневный/еженедельный/ежечасный скан через schtasks или cron |
 | **Отчёты** | HTML и JSON с экранированием, статистикой и IOC |
-| **CLI + GUI** | 17 команд CLI и 11 страниц GUI с единым движком |
+| **CLI + GUI** | 19 команд CLI и 11 страниц GUI с единым движком |
 
 ## Скриншоты
 
@@ -66,7 +68,8 @@
 
 Готовые сборки — на странице [Releases](https://github.com/vscode228/aegis-antivirus/releases/latest):
 
-- **Aegis-windows.zip** — портативная GUI-версия (`Aegis.exe`), распаковать и запустить;
+- **Aegis-windows.zip** — портативная GUI-версия (`Aegis.exe`) вместе с
+  `aegis-cli.exe` для планировщика, распаковать и запустить;
 - **aegis-cli.exe** — автономный CLI одним файлом.
 
 Установка не требуется, права администратора не нужны.
@@ -86,6 +89,8 @@ python -m aegis guard "C:\Users\Public\Downloads"
 python -m aegis web "https://example.com/login"
 python -m aegis selfcheck
 python -m aegis audit
+python -m aegis rootkit
+python -m aegis schedule list
 python -m aegis doctor
 ```
 
@@ -111,6 +116,10 @@ aegis allow add <sha256>|list|remove <id>
 aegis history [--json] [--limit N]
 aegis report <scan_id> [--json]
 aegis signatures [--json] [--reload]
+aegis feeds update|status|import
+aegis response kill <pid>|quarantine <path>|restore <id>
+aegis rootkit [--no-processes] [--no-drivers] [--limit N] [--json]
+aegis schedule add|list|remove
 aegis doctor
 aegis version
 aegis gui
@@ -135,6 +144,19 @@ aegis web "http://micros0ft-login.top/verify/account?user=1"
 aegis web "https://example.com" --online --json
 aegis selfcheck --init --paths aegis signatures
 aegis selfcheck --paths aegis signatures --report selfcheck.json
+```
+
+### Анти-rootkit и расписание
+
+```powershell
+# скрытые процессы и подписи драйверов (Windows)
+aegis rootkit --json
+aegis rootkit --no-drivers
+
+# ежедневный быстрый скан в 03:00
+aegis schedule add --schedule daily --at 03:00
+aegis schedule list
+aegis schedule remove --name scan
 ```
 
 Подробное сравнение с массовыми антивирусами и список отложенных функций —

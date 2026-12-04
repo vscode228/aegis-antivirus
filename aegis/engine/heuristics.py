@@ -148,8 +148,15 @@ def evaluate_file(
     size: int = 0,
     pe: dict[str, Any] | None = None,
     attributes: int = 0,
+    signed_valid: bool = False,
 ) -> list[HeuristicHit]:
-    """Run all structural and name-based heuristics for one file."""
+    """Run all structural and name-based heuristics for one file.
+
+    ``signed_valid`` is set by the scanner when Windows confirms an embedded
+    or catalog signature.  A valid signature does not make a file harmless,
+    but it does mean broad API/structural heuristics are too weak to raise a
+    verdict on their own; hash, YARA and IOC matches still fire normally.
+    """
     hits: list[HeuristicHit] = []
     name = Path(path).name
     lower_name = name.lower()
@@ -229,8 +236,8 @@ def evaluate_file(
             _hit(
                 "HEUR-PACKER",
                 "Упаковщик или протектор",
-                "high",
-                20 if is_upx else 34,
+                "low" if is_upx else "medium",
+                10 if is_upx else 18,
                 "Секции соответствуют известному упаковщику; код скрыт.",
                 packer,
                 "T1027.002",
@@ -242,9 +249,9 @@ def evaluate_file(
         if is_upx:
             severity, score = "low", 8
         elif large:
-            severity, score = "medium", 18
+            severity, score = "medium", 16
         else:
-            severity, score = "high", 30
+            severity, score = "high", 26
         hits.append(
             _hit(
                 "HEUR-WX",
@@ -263,7 +270,7 @@ def evaluate_file(
                 "HEUR-ENTROPY",
                 "Очень высокая энтропия секции",
                 "low" if is_upx else "medium",
-                6 if is_upx else 15,
+                5 if is_upx else 12,
                 "Секция выглядит сжатой или зашифрованной.",
                 f"{max_entropy:.2f} бит/байт",
                 "T1027.002",
@@ -301,7 +308,7 @@ def evaluate_file(
                 "HEUR-NO-IMPORTS",
                 "PE без таблицы импорта",
                 "low" if large else "medium",
-                12 if large else 22,
+                10 if large else 18,
                 "Отсутствие импортов типично для упакованных и шелл-кодов, но бывает и у больших приложений.",
                 "imports=0",
                 "T1027",
@@ -385,7 +392,7 @@ def evaluate_file(
                 "HEUR-INJECTION",
                 "API внедрения в процессы",
                 "high",
-                36,
+                32,
                 "Набор импортов используется для инъекций в чужие процессы.",
                 ", ".join(sorted(INJECTION_APIS & functions)),
                 "T1055",
@@ -537,8 +544,10 @@ def evaluate_file(
         )
     # Signed components in system/Program Files directories are trusted
     # context: broad API-surface checks stay in the report as informational
-    # detail but never raise the verdict on their own.
-    if _trusted_signed(path, pe):
+    # detail but never raise the verdict on their own.  A signature that
+    # Windows itself validated (embedded or catalog) gets the same treatment
+    # even outside those directories.
+    if _trusted_signed(path, pe) or signed_valid:
         hits = [
             replace(hit, score=0, severity="info")
             if hit.rule_id in GENERIC_PE_HITS

@@ -49,6 +49,8 @@ DISPATCH = {
     "guard_alert": ("protection", "on_alert"),
     "selfcheck_done": ("protection", "on_selfcheck"),
     "web_done": ("protection", "on_web_done"),
+    "rootkit_done": ("protection", "on_rootkit_done"),
+    "schedule_done": ("protection", "on_schedule_done"),
     "db_event": ("databases", "on_event"),
 }
 

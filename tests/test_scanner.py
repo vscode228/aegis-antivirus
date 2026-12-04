@@ -130,6 +130,25 @@ class ScannerTests(unittest.TestCase):
         self.assertIn("SIG-IMPHASH", {f.rule_id for f in result.findings})
         self.assertGreaterEqual(result.score, 70)
 
+    def test_valid_signature_demotes_soft_findings(self) -> None:
+        findings = [
+            Finding("HEUR-WX", "WX", "high", 26),
+            Finding("AEG-CMD-003", "Download", "high", 50),
+            Finding("SIG-SHA256", "Hash", "critical", 100),
+            Finding("YARA-Test", "Yara", "high", 60),
+            Finding("IOC-MATCH", "IOC", "high", 45),
+            Finding("AUTHENTICODE-OK", "Signed", "info", 0),
+        ]
+        adjusted = _apply_trust_context(
+            findings, r"C:\Users\test\setup.exe", None, "valid"
+        )
+        by_id = {finding.rule_id: finding for finding in adjusted}
+        self.assertEqual(by_id["HEUR-WX"].score, 0)
+        self.assertEqual(by_id["AEG-CMD-003"].severity, "info")
+        self.assertEqual(by_id["SIG-SHA256"].score, 100)
+        self.assertEqual(by_id["YARA-Test"].score, 60)
+        self.assertEqual(by_id["IOC-MATCH"].score, 45)
+
     def test_allowlist_overrides_detection(self) -> None:
         payload = b"hash detection payload"
         digest = hashlib.sha256(payload).hexdigest()

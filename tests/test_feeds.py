@@ -107,6 +107,61 @@ class FeedTests(unittest.TestCase):
         data = json.loads(target.read_text(encoding="utf-8"))
         self.assertIn("b" * 64, data["hashes"]["sha256"])
 
+    def test_malwarebazaar_payload(self) -> None:
+        body = feeds._mb_payload(
+            "recent_detections", hours=24, empty="", selector="time"
+        )
+        self.assertIn(b"query=recent_detections", body)
+        self.assertIn(b"hours=24", body)
+        self.assertIn(b"selector=time", body)
+        self.assertNotIn(b"empty", body)
+
+    def test_parse_malwarebazaar_all_hashes(self) -> None:
+        items = [
+            {
+                "sha256_hash": "a" * 64,
+                "sha1_hash": "b" * 40,
+                "md5_hash": "c" * 32,
+                "imphash": "d" * 32,
+                "signature": "Test.Family",
+                "tags": ["exe", "loader"],
+                "file_type": "exe",
+                "file_name": "sample.exe",
+                "cscb_listed": True,
+                "cscb_reason": "abused certificate",
+                "code_sign_subject": "CN=Test",
+            }
+        ]
+        parsed = feeds.parse_malwarebazaar(items)
+        for algorithm, digest in (
+            ("sha256", "a" * 64),
+            ("sha1", "b" * 40),
+            ("md5", "c" * 32),
+            ("imphash", "d" * 32),
+        ):
+            self.assertIn(digest, parsed["hashes"][algorithm])
+        self.assertEqual(parsed["families"], ["Test.Family"])
+        self.assertIn("loader", parsed["tags"])
+        self.assertEqual(parsed["cscb"][0]["subject"], "CN=Test")
+
+    def test_write_hash_rules_includes_imphash(self) -> None:
+        target = self.root / "mb-full.json"
+        count = feeds.write_hash_rules(
+            [
+                {
+                    "sha256_hash": "e" * 64,
+                    "md5_hash": "f" * 32,
+                    "imphash": "1" * 32,
+                    "signature": "Full.Family",
+                }
+            ],
+            target,
+        )
+        self.assertEqual(count, 3)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        self.assertIn("1" * 32, data["hashes"]["imphash"])
+        self.assertIn("f" * 32, data["hashes"]["md5"])
+
 
 if __name__ == "__main__":
     unittest.main()

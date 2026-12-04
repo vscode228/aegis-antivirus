@@ -56,6 +56,7 @@ jobs:
 
       - name: Package
         run: |
+          Copy-Item dist\aegis-cli.exe dist\Aegis\aegis-cli.exe
           Compress-Archive -Path dist\Aegis\* -DestinationPath Aegis-windows.zip
           Copy-Item dist\aegis-cli.exe aegis-cli.exe
 

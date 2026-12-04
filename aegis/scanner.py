@@ -62,20 +62,48 @@ def _trusted_pe_context(path: str, pe: dict[str, Any] | None) -> bool:
 
 
 def _apply_trust_context(
-    findings: list[Finding], path: str, pe: dict[str, Any] | None
+    findings: list[Finding],
+    path: str,
+    pe: dict[str, Any] | None,
+    signature_status: str = "",
 ) -> list[Finding]:
-    """Keep hash detections, but demote heuristic/string noise in system files."""
-    if not _trusted_pe_context(path, pe):
+    """Keep hard detections, demote weak context in trusted files.
+
+    A file in System32 or Program Files is trusted context.  A file whose
+    embedded or catalog signature Windows validated is trusted anywhere.
+    Hash, imphash, YARA, IOC and allowlist matches are never demoted; broad
+    string/heuristic hits become informational so a signed application cannot
+    reach the suspicious threshold on symbol names alone.
+    """
+    valid_signature = signature_status == "valid"
+    if not (_trusted_pe_context(path, pe) or valid_signature):
         return findings
+    hard_prefixes = ("SIG-", "YARA-")
+    hard_ids = {"IOC-MATCH", "ALLOWLIST", "AUTHENTICODE-BAD"}
     adjusted: list[Finding] = []
     for finding in findings:
-        if finding.rule_id.startswith("SIG-") or finding.rule_id == "ALLOWLIST":
+        if finding.rule_id.startswith(hard_prefixes) or finding.rule_id in hard_ids:
             adjusted.append(finding)
         elif finding.severity != "info" or finding.score:
             adjusted.append(replace(finding, severity="info", score=0))
         else:
             adjusted.append(finding)
     return adjusted
+
+
+def _should_check_signature(path: str, pe: dict[str, Any] | None) -> bool:
+    """Avoid a WinVerifyTrust call for every unsigned user binary.
+
+    Embedded signatures are cheap to notice from the PE header.  Catalog
+    signatures are invisible there, so they are only checked for files in
+    Windows/Program Files directories where catalog signing is the norm.
+    """
+    if not pe or not pe.get("valid"):
+        return False
+    if pe.get("signed"):
+        return True
+    normalized = path.lower().replace("/", "\\")
+    return any(part in normalized for part in SYSTEM_TRUST_DIRS + PROGRAM_TRUST_DIRS)
 
 
 SCRIPT_EXTENSIONS = {
@@ -471,10 +499,10 @@ class Scanner:
     # -- analysis ------------------------------------------------------
     def _add_authenticode_finding(
         self, findings: list[Finding], path: str
-    ) -> None:
+    ) -> str:
         info = verify_authenticode(path)
         if not info.get("available"):
-            return
+            return ""
         status = str(info.get("status") or "")
         if is_bad_status(status):
             findings.append(
@@ -492,19 +520,30 @@ class Scanner:
                 )
             )
         elif status == "valid":
+            kind = str(info.get("kind") or "embedded")
             findings.append(
                 Finding(
                     rule_id="AUTHENTICODE-OK",
                     name="Действительная подпись Authenticode",
                     severity="info",
                     score=0,
-                    description="Подпись файла проверена Windows.",
-                    evidence="authenticode:valid",
+                    description=(
+                        "Подпись файла проверена Windows "
+                        f"({'каталожная' if kind == 'catalog' else 'встроенная'})."
+                    ),
+                    evidence=f"authenticode:valid:{kind}",
                     technique="",
                 )
             )
+        return status
 
-    def _ioc_findings(self, iocs: dict[str, list[str]]) -> list[Finding]:
+    def _ioc_findings(
+        self,
+        iocs: dict[str, list[str]],
+        *,
+        path: str = "",
+        pe_valid: bool = False,
+    ) -> list[Finding]:
         if self.storage is None or not iocs:
             return []
         matcher = getattr(self.storage, "match_iocs", None)
@@ -514,22 +553,35 @@ class Scanner:
             matches = matcher(iocs)
         except Exception:
             return []
+        if not matches:
+            return []
+        # A URL inside a plain text file (browser history, notes, a report)
+        # is weak evidence.  It becomes a scored hit only for executables,
+        # for multiple independent matches, or when the feed marks it as a
+        # malware download.
+        executable_context = pe_valid or Path(path).suffix.lower() in EXECUTABLE_EXTENSIONS
         findings: list[Finding] = []
         seen: set[tuple[str, str]] = set()
         for item in matches[:10]:
             kind = str(item.get("kind", ""))
             value = str(item.get("value", ""))
             source = str(item.get("source", "feed"))
+            note = str(item.get("note") or "")
             if (kind, value) in seen:
                 continue
             seen.add((kind, value))
+            strong = (
+                executable_context
+                or len(matches) >= 2
+                or "malware" in note.lower()
+            )
             findings.append(
                 Finding(
                     rule_id="IOC-MATCH",
                     name=f"Индикатор из фида {source}",
-                    severity="high",
-                    score=45,
-                    description=str(item.get("note") or "Совпадение с IOC-фидом."),
+                    severity="high" if strong else "info",
+                    score=45 if strong else 0,
+                    description=note or "Совпадение с IOC-фидом.",
                     evidence=f"{kind}: {value}"[:200],
                     technique="T1071",
                 )
@@ -608,8 +660,10 @@ class Scanner:
 
         pe = parse_pe(data) if data[:2] == b"MZ" else None
         pe_valid = bool(pe and pe.get("valid"))
-        if pe_valid and pe.get("signed"):
-            self._add_authenticode_finding(findings, path)
+        signature_status = ""
+        if pe_valid and _should_check_signature(path, pe):
+            signature_status = self._add_authenticode_finding(findings, path)
+        signed_valid = signature_status == "valid"
         if pe_valid and not hash_hit:
             imphash = str(pe.get("imphash") or "")
             if imphash:
@@ -628,7 +682,13 @@ class Scanner:
                             technique=signature.technique,
                         )
                     )
-        for hit in evaluate_file(path, size=size, pe=pe if pe_valid else None, attributes=attributes):
+        for hit in evaluate_file(
+            path,
+            size=size,
+            pe=pe if pe_valid else None,
+            attributes=attributes,
+            signed_valid=signed_valid,
+        ):
             findings.append(
                 Finding(
                     rule_id=hit.rule_id,
@@ -666,7 +726,7 @@ class Scanner:
                     technique=match.technique,
                 )
             )
-        findings.extend(self._ioc_findings(iocs))
+        findings.extend(self._ioc_findings(iocs, path=path, pe_valid=pe_valid))
         findings.extend(self._yara_findings(data))
         if _powershell_script_context(path, strings_text) and not any(
             finding.rule_id == "AEG-CMD-003" for finding in findings
@@ -735,7 +795,7 @@ class Scanner:
         # Signed/system context: keep hash matches, demote broad string and
         # heuristic noise from catalog-signed Windows components.
         findings = _apply_trust_context(
-            findings, path, pe if pe_valid else None
+            findings, path, pe if pe_valid else None, signature_status
         )
 
         # Deduplicate and keep the strongest findings.
@@ -750,7 +810,9 @@ class Scanner:
 
         score = combine_score(ordered)
         verdict = "clean"
-        if any(f.severity == "critical" for f in ordered) or score >= options.malicious_threshold:
+        if any(
+            f.severity == "critical" and f.score > 0 for f in ordered
+        ) or score >= options.malicious_threshold:
             verdict = "malicious"
         elif score >= options.suspicious_threshold:
             verdict = "suspicious"

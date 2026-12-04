@@ -9,10 +9,12 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any
 
+from ... import rootkit, scheduler
 from ...canary import CanaryManager, default_canary_paths
 from ...guard import Guard
 from ...report import fmt_time
 from ...scanner import default_quick_targets
+from ...scheduler import ScheduleError
 from ...selfcheck import self_check
 from ...web import check_url
 from ..theme import COLORS, FONTS
@@ -40,6 +42,8 @@ class ProtectionPage(BasePage):
         self.guard: Guard | None = None
         self._selfcheck_running = False
         self._url_running = False
+        self._rootkit_running = False
+        self._schedule_running = False
         settings = self.app.app_config.settings
         self.var_realtime = tk.BooleanVar(value=bool(settings.realtime_enabled))
         self.var_behavior = tk.BooleanVar(value=bool(settings.behavior_enabled))
@@ -201,7 +205,7 @@ class ProtectionPage(BasePage):
         head.pack(fill="x", pady=(0, 6))
         tk.Label(
             head,
-            text="Целостность установки",
+            text="Целостность",
             bg=COLORS["surface"],
             fg=COLORS["text"],
             font=FONTS["h3"],
@@ -210,6 +214,14 @@ class ProtectionPage(BasePage):
             head, text="Проверить", style="Ghost.TButton", command=self.run_selfcheck
         )
         self.selfcheck_btn.pack(side="right")
+        self.schedule_btn = ttk.Button(
+            head, text="Автоскан", style="Ghost.TButton", command=self.install_schedule
+        )
+        self.schedule_btn.pack(side="right", padx=(0, 6))
+        self.rootkit_btn = ttk.Button(
+            head, text="Rootkit", style="Ghost.TButton", command=self.run_rootkit
+        )
+        self.rootkit_btn.pack(side="right", padx=(0, 6))
         self.selfcheck_table = DataTable(
             check_card.body,
             [("status", "Статус", 70), ("name", "Проверка", 150), ("detail", "Детали", 300)],
@@ -406,6 +418,84 @@ class ProtectionPage(BasePage):
         self._append(f"URL {data.get('host', '')}: {label}", "bad" if verdict == "malicious" else "warn" if verdict == "suspicious" else "ok")
 
     # -- actions -------------------------------------------------------
+    def run_rootkit(self) -> None:
+        if self._rootkit_running:
+            return
+        self._rootkit_running = True
+        self.rootkit_btn.configure(state="disabled")
+        self.app.set_status("Anti-rootkit: проверка...", "info")
+
+        def worker() -> None:
+            try:
+                report = rootkit.scan_rootkit(driver_limit=120)
+                self.app.post("rootkit_done", report)
+            except Exception as exc:
+                self.app.post("rootkit_done", {"error": str(exc)})
+
+        threading.Thread(target=worker, name="aegis-rootkit", daemon=True).start()
+
+    def on_rootkit_done(self, payload: Any) -> None:
+        self._rootkit_running = False
+        try:
+            self.rootkit_btn.configure(state="normal")
+        except tk.TclError:
+            return
+        data = payload or {}
+        if data.get("error"):
+            self.app.set_status(f"Anti-rootkit: {data['error']}", "bad")
+            return
+        verdict = str(data.get("verdict", "clean"))
+        findings = data.get("findings") or []
+        label = {"clean": "чисто", "suspicious": "подозрительно", "malicious": "опасно"}.get(verdict, verdict)
+        suffix = "" if data.get("elevated") else " · без админа"
+        self._append(f"Anti-rootkit: {label}, находок {len(findings)}{suffix}", "ok" if verdict == "clean" else "bad")
+        self.app.set_status(f"Anti-rootkit: {label}", "ok" if verdict == "clean" else "bad")
+
+    def install_schedule(self) -> None:
+        if self._schedule_running:
+            return
+        self._schedule_running = True
+        self.schedule_btn.configure(state="disabled")
+        self.app.set_status("Планировщик: создаю задачу...", "info")
+        try:
+            executable, arguments = scheduler.scan_executable()
+        except ScheduleError as exc:
+            self._schedule_running = False
+            self.schedule_btn.configure(state="normal")
+            self.app.set_status(f"Планировщик: {exc}", "bad")
+            return
+
+        def worker() -> None:
+            try:
+                result = scheduler.install(
+                    "daily",
+                    executable,
+                    arguments,
+                    schedule="daily",
+                    at="03:00",
+                )
+                self.app.post("schedule_done", {"ok": True, **result})
+            except ScheduleError as exc:
+                self.app.post("schedule_done", {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                self.app.post("schedule_done", {"ok": False, "error": str(exc)})
+
+        threading.Thread(target=worker, name="aegis-schedule", daemon=True).start()
+
+    def on_schedule_done(self, payload: Any) -> None:
+        self._schedule_running = False
+        try:
+            self.schedule_btn.configure(state="normal")
+        except tk.TclError:
+            return
+        data = payload or {}
+        if not data.get("ok"):
+            self.app.set_status(f"Планировщик: {data.get('error', 'ошибка')}", "bad")
+            return
+        name = data.get("name", "Aegis-daily")
+        self._append(f"Планировщик: задача {name} создана", "ok")
+        self.app.set_status("Ежедневный скан запланирован", "ok")
+
     def install_canary(self) -> None:
         try:
             manager = self.guard.canary if self.guard is not None else CanaryManager()

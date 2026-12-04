@@ -11,6 +11,7 @@ import io
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -243,16 +244,31 @@ def import_nsrl(
     return total
 
 
-def malwarebazaar_hashes(
-    api_key: str, *, limit: int = 1000, timeout: int = FETCH_TIMEOUT_S
-) -> list[dict[str, Any]]:
-    """Fetch recent malware hashes from MalwareBazaar (no samples)."""
+MALWAREBAZAAR_URL = "https://mb-api.abuse.ch/api/v1/"
+MB_HASH_FIELDS = {
+    "md5": ("md5_hash", 32),
+    "sha1": ("sha1_hash", 40),
+    "sha256": ("sha256_hash", 64),
+}
+
+
+def _mb_payload(query: str, **params: Any) -> bytes:
+    fields: list[tuple[str, str]] = [("query", query)]
+    for key, value in params.items():
+        if value is None or value == "":
+            continue
+        fields.append((key, str(value)))
+    return urllib.parse.urlencode(fields).encode("utf-8")
+
+
+def _mb_request(
+    api_key: str, payload: bytes, *, timeout: int = FETCH_TIMEOUT_S
+) -> dict[str, Any]:
     if not api_key:
         raise FeedError("MalwareBazaar requires an Auth-Key")
-    body = b"query=get_recent&selector=time"
     request = urllib.request.Request(
-        "https://mb-api.abuse.ch/api/v1/",
-        data=body,
+        MALWAREBAZAAR_URL,
+        data=payload,
         headers={"User-Agent": USER_AGENT, "Auth-Key": api_key},
         method="POST",
     )
@@ -261,36 +277,172 @@ def malwarebazaar_hashes(
             data = json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise FeedError(str(exc)) from exc
-    if data.get("query_status") != "ok":
-        raise FeedError(str(data.get("query_status") or "MalwareBazaar error"))
+    status = str(data.get("query_status") or "")
+    if status == "no_results":
+        return {"query_status": "no_results", "data": []}
+    if status != "ok":
+        raise FeedError(status or "MalwareBazaar error")
+    return data
+
+
+def malwarebazaar_query(
+    api_key: str, query: str, *, timeout: int = FETCH_TIMEOUT_S, **params: Any
+) -> dict[str, Any]:
+    """Run any MalwareBazaar query and return the raw response."""
+    return _mb_request(api_key, _mb_payload(query, **params), timeout=timeout)
+
+
+def malwarebazaar_hashes(
+    api_key: str, *, limit: int = 1000, timeout: int = FETCH_TIMEOUT_S
+) -> list[dict[str, Any]]:
+    """Fetch recent malware hashes from MalwareBazaar (no samples)."""
+    data = malwarebazaar_query(
+        api_key, "get_recent", selector="time", timeout=timeout
+    )
     return list(data.get("data") or [])[:limit]
 
 
-def write_hash_rules(items: Iterable[dict[str, Any]], path: str | os.PathLike[str]) -> int:
-    hashes: dict[str, dict[str, Any]] = {}
+def malwarebazaar_recent_detections(
+    api_key: str, *, hours: int = 24, limit: int = 1000, timeout: int = FETCH_TIMEOUT_S
+) -> list[dict[str, Any]]:
+    """Fresh detections by signature for the last *hours* hours."""
+    data = malwarebazaar_query(
+        api_key, "recent_detections", hours=int(hours), timeout=timeout
+    )
+    return list(data.get("data") or [])[:limit]
+
+
+def malwarebazaar_info(
+    api_key: str, sha256: str, *, timeout: int = FETCH_TIMEOUT_S
+) -> list[dict[str, Any]]:
+    """Full metadata for one SHA-256 hash."""
+    value = str(sha256 or "").strip().lower()
+    if len(value) != 64:
+        raise FeedError("MalwareBazaar get_info needs a SHA-256 hash")
+    data = malwarebazaar_query(api_key, "get_info", hash=value, timeout=timeout)
+    return list(data.get("data") or [])[:1]
+
+
+def malwarebazaar_by_imphash(
+    api_key: str, imphash: str, *, limit: int = 1000, timeout: int = FETCH_TIMEOUT_S
+) -> list[dict[str, Any]]:
+    """Samples sharing an import hash (fuzzy family lookup)."""
+    value = str(imphash or "").strip().lower()
+    if len(value) != 32:
+        raise FeedError("MalwareBazaar get_imphash needs a 32-character imphash")
+    data = malwarebazaar_query(api_key, "get_imphash", imphash=value, timeout=timeout)
+    return list(data.get("data") or [])[:limit]
+
+
+def _valid_hex(value: str, length: int) -> bool:
+    return len(value) == length and all(ch in "0123456789abcdef" for ch in value)
+
+
+def parse_malwarebazaar(items: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Turn raw MalwareBazaar records into hash tables plus metadata.
+
+    Pure function: no network and no filesystem, so it is easy to test with
+    synthetic records.
+    """
+    hashes: dict[str, dict[str, Any]] = {
+        name: {} for name in ("md5", "sha1", "sha256", "imphash")
+    }
+    families: set[str] = set()
+    tags: set[str] = set()
+    cscb: list[dict[str, Any]] = []
+    files: list[str] = []
+
     for item in items:
-        value = str(item.get("sha256_hash") or "").lower()
-        if len(value) != 64:
+        if not isinstance(item, dict):
             continue
-        hashes[value] = {
-            "name": str(item.get("signature") or "MalwareBazaar sample"),
-            "severity": "critical",
-            "score": 100,
-            "description": "SHA-256 найден в MalwareBazaar.",
-            "technique": "T1204",
-            "family": str(item.get("signature") or ""),
-        }
+        family = ""
+        for field in ("signature", "file_name", "file_type"):
+            candidate = str(item.get(field) or "").strip()
+            if candidate:
+                family = candidate
+                break
+        family = family or "MalwareBazaar sample"
+        families.add(family)
+
+        item_tags = [str(tag) for tag in (item.get("tags") or []) if tag]
+        tags.update(item_tags)
+        description = "Найдено в MalwareBazaar."
+        if item_tags:
+            description += " Теги: " + ", ".join(item_tags[:6]) + "."
+        if item.get("file_type"):
+            description += f" Тип: {item['file_type']}."
+
+        for algorithm, (field, length) in MB_HASH_FIELDS.items():
+            value = str(item.get(field) or "").strip().lower()
+            if not _valid_hex(value, length):
+                continue
+            hashes[algorithm][value] = {
+                "name": family,
+                "severity": "critical",
+                "score": 100,
+                "description": description,
+                "technique": "T1204",
+                "family": family,
+            }
+
+        imphash = str(item.get("imphash") or "").strip().lower()
+        if _valid_hex(imphash, 32):
+            hashes["imphash"][imphash] = {
+                "name": family,
+                "severity": "high",
+                "score": 70,
+                "description": description,
+                "technique": "T1027",
+                "family": family,
+            }
+
+        if item.get("cscb_listed") or item.get("cscb_reason"):
+            cscb.append(
+                {
+                    "sha256": str(item.get("sha256_hash") or ""),
+                    "issuer": str(
+                        item.get("code_sign_issuer") or item.get("issuer") or ""
+                    ),
+                    "subject": str(
+                        item.get("code_sign_subject") or item.get("subject") or ""
+                    ),
+                    "serial": str(
+                        item.get("code_sign_serial") or item.get("serial") or ""
+                    ),
+                    "reason": str(item.get("cscb_reason") or ""),
+                }
+            )
+        if item.get("file_name"):
+            files.append(str(item["file_name"]))
+
+    return {
+        "hashes": hashes,
+        "families": sorted(families),
+        "tags": sorted(tags),
+        "cscb": cscb,
+        "files": files,
+    }
+
+
+def write_hash_rules(items: Iterable[dict[str, Any]], path: str | os.PathLike[str]) -> int:
+    """Write MD5/SHA-1/SHA-256/imphash rules from MalwareBazaar records."""
+    parsed = parse_malwarebazaar(items)
+    hashes = parsed["hashes"]
+    total = sum(len(table) for table in hashes.values())
     payload = {
-        "name": "MalwareBazaar recent hashes",
-        "version": 1,
+        "name": "MalwareBazaar indicators",
+        "version": 2,
         "updated": "",
-        "description": "Recent malware SHA-256 hashes from abuse.ch MalwareBazaar.",
-        "hashes": {"sha256": hashes},
+        "description": (
+            "MD5/SHA-1/SHA-256/imphash indicators from abuse.ch MalwareBazaar."
+        ),
+        "hashes": hashes,
         "rules": [],
+        "cscb": parsed["cscb"],
     }
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_suffix(target.suffix + ".tmp")
     temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temp, target)
-    return len(hashes)
+    return total
